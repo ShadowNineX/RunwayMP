@@ -1,3 +1,6 @@
 [submodule "SDK/Runway-CXX-Headers"]
 	path = SDK/Runway-CXX-Headers
 	url = https://github.com/ShadowNineX/Runway-CXX-Headers.git
+[submodule "SDK/RE-UE4SS"]
+	path = SDK/RE-UE4SS
+	url = https://github.com/UE4SS-RE/RE-UE4SS.git

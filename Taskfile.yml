@@ -1,0 +1,39 @@
+version: '3'
+
+tasks:
+  default:
+    desc: Show available tasks.
+    cmds:
+      - task: help
+
+  help:
+    desc: Show available tasks.
+    cmds:
+      - cmd: 'echo "Available tasks: configure, build, clean, rebuild, run-cmake"'
+
+  configure:
+    desc: Configure the project with Visual Studio MSVC (x64) and vcpkg toolchain.
+    cmds:
+      - cmd: 'cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE="C:/Users/Shadow/scoop/apps/vcpkg/current/scripts/buildsystems/vcpkg.cmake"'
+
+  build:
+    desc: Build the project with MSVC for Game__Shipping__Win64.
+    cmds:
+      - cmd: 'cmake --build build --config Game__Shipping__Win64'
+
+  clean:
+    desc: Stop MSBuild PDB server process and remove the build directory.
+    cmds:
+      - cmd: 'powershell -NoProfile -Command "Stop-Process -Name mspdbsrv -Force -ErrorAction SilentlyContinue; if (Test-Path ''build'') { Remove-Item -Recurse -Force ''build'' }"'
+
+  rebuild:
+    desc: Clean, configure, and rebuild the project.
+    cmds:
+      - task: clean
+      - task: configure
+      - task: build
+
+  run-cmake:
+    desc: Print the raw CMake configure command.
+    cmds:
+      - cmd: 'echo "cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE=\"C:/Users/Shadow/scoop/apps/vcpkg/current/scripts/buildsystems/vcpkg.cmake\""'
