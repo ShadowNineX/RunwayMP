@@ -1,10 +1,11 @@
-# Build directories
+# Build & Package directories
 build/
 build*/
 out/
 bin/
 dist/
 .cache/
+vcpkg_installed/
 
 # IDE / Editor configuration
 .vscode/
@@ -16,7 +17,7 @@ dist/
 *.userosv
 *.sln.docstates
 
-# CMake generated files
+# CMake & Tooling generated files
 CMakeCache.txt
 CMakeFiles/
 CMakeScripts/
@@ -37,6 +38,10 @@ compile_commands.json
 *.exe
 *.pdb
 *.idb
+# Temporary & Backup files
+*~
+*.tmp
+*.bak
 
 # OS files
 .DS_Store

@@ -6,10 +6,7 @@
             "displayName": "Visual Studio MSVC x64",
             "description": "RE-UE4SS MSVC Build",
             "generator": "Visual Studio 18 2026",
-            "binaryDir": "${sourceDir}/build",
-            "cacheVariables": {
-                "CMAKE_TOOLCHAIN_FILE": "C:/Users/Shadow/scoop/apps/vcpkg/current/scripts/buildsystems/vcpkg.cmake"
-            }
+            "binaryDir": "${sourceDir}/build"
         }
     ],
     "buildPresets": [

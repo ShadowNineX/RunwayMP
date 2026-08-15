@@ -1,5 +1,9 @@
 version: '3'
 
+vars:
+  GAME_DIR: 'G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64'
+  GAME_EXE: 'Runway-Win64-Shipping.exe'
+
 tasks:
   default:
     desc: Show available tasks.
@@ -9,12 +13,12 @@ tasks:
   help:
     desc: Show available tasks.
     cmds:
-      - cmd: 'echo "Available tasks: configure, build, clean, rebuild, run-cmake"'
+      - cmd: 'echo "Available tasks: configure, build, clean, rebuild, build-server, server, deploy, launch, dev"'
 
   configure:
-    desc: Configure the project with Visual Studio MSVC (x64) and vcpkg toolchain.
+    desc: Configure the project with Visual Studio MSVC (x64).
     cmds:
-      - cmd: 'cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE="C:/Users/Shadow/scoop/apps/vcpkg/current/scripts/buildsystems/vcpkg.cmake"'
+      - cmd: 'cmake -S . -B build -A x64'
 
   build:
     desc: Build the project with MSVC for Game__Shipping__Win64.
@@ -22,9 +26,9 @@ tasks:
       - cmd: 'cmake --build build --config Game__Shipping__Win64'
 
   clean:
-    desc: Stop MSBuild PDB server process and remove the build directory.
+    desc: Stop running game instances, MSBuild PDB server, and remove build directory.
     cmds:
-      - cmd: 'powershell -NoProfile -Command "Stop-Process -Name mspdbsrv -Force -ErrorAction SilentlyContinue; if (Test-Path ''build'') { Remove-Item -Recurse -Force ''build'' }"'
+      - cmd: 'powershell -NoProfile -Command "Stop-Process -Name Runway-Win64-Shipping -Force -ErrorAction SilentlyContinue; Stop-Process -Name mspdbsrv -Force -ErrorAction SilentlyContinue; if (Test-Path ''build'') { Remove-Item -Recurse -Force ''build'' }"'
 
   rebuild:
     desc: Clean, configure, and rebuild the project.
@@ -33,7 +37,37 @@ tasks:
       - task: configure
       - task: build
 
-  run-cmake:
-    desc: Print the raw CMake configure command.
+  build-server:
+    desc: Build the Go ENet + Fiber v3 server executable (runwaymp.exe).
+    dir: server
     cmds:
-      - cmd: 'echo "cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE=\"C:/Users/Shadow/scoop/apps/vcpkg/current/scripts/buildsystems/vcpkg.cmake\""'
+      - cmd: 'go build -o runwaymp.exe .'
+
+  server:
+    desc: Build and run the Go ENet + Fiber v3 multiplayer server.
+    dir: server
+    deps: [build-server]
+    cmds:
+      - cmd: 'powershell -NoProfile -Command ".\runwaymp.exe"'
+
+  deploy:
+    desc: Copy built proxy dwmapi.dll, UE4SS.dll, RunwayMP C++ mod DLL, companion main.lua script, and enabled.txt to game folder.
+    deps: [build]
+    cmds:
+      - cmd: 'powershell -NoProfile -Command "Stop-Process -Name Runway-Win64-Shipping -Force -ErrorAction SilentlyContinue; Copy-Item -Force build\Game__Shipping__Win64\bin\dwmapi.dll G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\dwmapi.dll; Copy-Item -Force build\Game__Shipping__Win64\bin\UE4SS.dll G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\UE4SS.dll; New-Item -ItemType Directory -Force G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\Mods\RunwayMP\dlls; New-Item -ItemType Directory -Force G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\Mods\RunwayMP\Scripts; Copy-Item -Force build\Game__Shipping__Win64\RunwayMP.dll G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\Mods\RunwayMP\dlls\main.dll; Copy-Item -Force build\Game__Shipping__Win64\RunwayMP.dll G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\Mods\RunwayMP\dlls\RunwayMP.dll; Copy-Item -Force src\Mod\main.lua G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\Mods\RunwayMP\Scripts\main.lua; New-Item -ItemType File -Force G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\Mods\RunwayMP\enabled.txt"'
+
+  launch:
+    desc: Launch game instances (e.g., task launch INSTANCES=1 or task launch INSTANCES=2).
+    vars:
+      INSTANCES: '{{.INSTANCES | default "1"}}'
+    cmds:
+      - cmd: 'powershell -NoProfile -Command "Set-Content -Path G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\steam_appid.txt -Value 1585250; 1..{{.INSTANCES}} | ForEach-Object { Start-Process -WorkingDirectory G:\SteamLibrary\steamapps\common\Neodash -FilePath G:\SteamLibrary\steamapps\common\Neodash\Runway.exe -ArgumentList \"-ALLOW_MULTIPLE_INSTANCES -windowed -ResX=1280 -ResY=720\"; Start-Sleep -Seconds 2 }"'
+
+  dev:
+    desc: Build mod DLL, deploy to game, and launch game instances (e.g., task dev INSTANCES=1 or task dev INSTANCES=2).
+    vars:
+      INSTANCES: '{{.INSTANCES | default "1"}}'
+    cmds:
+      - task: deploy
+      - task: launch
+        vars: { INSTANCES: '{{.INSTANCES}}' }
