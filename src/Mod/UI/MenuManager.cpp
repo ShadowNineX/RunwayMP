@@ -1,818 +1,404 @@
 #include "MenuManager.hpp"
+#include "../../Network/Endpoint.hpp"
+#include "../../Network/PlayerName.hpp"
+#include <Helpers/String.hpp>
+#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
+#include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/UObjectGlobals.hpp>
-#include <Unreal/FProperty.hpp>
-#include <Unreal/UFunction.hpp>
-#include <DynamicOutput/DynamicOutput.hpp>
-#include <Windows.h>
+#include <imgui.h>
+#include <utility>
+#include <algorithm>
+#include <filesystem>
+#include <string_view>
 
-#include <Windows.h>
+namespace {
+void ModuleAnchor() {}
 
-static bool IsObjectValid(RC::Unreal::UObject *obj) {
-  if (!obj)
-    return false;
-  constexpr auto invalid_flags = static_cast<RC::Unreal::EObjectFlags>(
-      static_cast<uint32_t>(RC::Unreal::RF_BeginDestroyed) |
-      static_cast<uint32_t>(RC::Unreal::RF_FinishDestroyed));
-  return !obj->HasAnyFlags(invalid_flags);
+bool IsNameWhitespace(uint32_t codepoint) {
+    return codepoint == ' ' || codepoint == 0x85 || codepoint == 0xa0 ||
+           codepoint == 0x1680 || (codepoint >= 0x2000 && codepoint <= 0x200a) ||
+           codepoint == 0x2028 || codepoint == 0x2029 || codepoint == 0x202f ||
+           codepoint == 0x205f || codepoint == 0x3000;
 }
 
-static RC::Unreal::UObject *GetObjectProperty(RC::Unreal::UObject *obj, const wchar_t *prop_name) {
-  if (!obj || !IsObjectValid(obj))
-    return nullptr;
-  auto prop = obj->GetPropertyByNameInChain(prop_name);
-  if (!prop)
-    return nullptr;
-  auto obj_prop = static_cast<RC::Unreal::FObjectProperty *>(prop);
-  if (!obj_prop)
-    return nullptr;
-  auto val_ptr = obj_prop->ContainerPtrToValuePtr<void>(obj);
-  if (!val_ptr)
-    return nullptr;
-  return obj_prop->GetObjectPropertyValue(val_ptr);
-}
-
-auto MenuManager::SetButtonLabel(RC::Unreal::UObject* button_obj, const wchar_t* label) -> void {
-  if (!button_obj || !IsObjectValid(button_obj)) return;
-
-  auto button_text_prop = button_obj->GetPropertyByNameInChain(STR("buttonText"));
-  if (button_text_prop) {
-    auto ptr = button_text_prop->ContainerPtrToValuePtr<void>(button_obj);
-    if (ptr) {
-      struct { RC::Unreal::FText val; } temp_text{ RC::Unreal::FText(label) };
-      button_text_prop->CopyCompleteValue(ptr, &temp_text.val);
+bool NextUtf8(std::string_view text, size_t& offset, uint32_t& codepoint) {
+    if (offset == text.size()) return false;
+    const auto first = static_cast<uint8_t>(text[offset++]);
+    unsigned extra = 0;
+    uint32_t minimum = 0;
+    codepoint = first;
+    if (first >= 0xc2 && first <= 0xdf) { codepoint = first & 0x1f; extra = 1; minimum = 0x80; }
+    else if (first >= 0xe0 && first <= 0xef) { codepoint = first & 0x0f; extra = 2; minimum = 0x800; }
+    else if (first >= 0xf0 && first <= 0xf4) { codepoint = first & 7; extra = 3; minimum = 0x10000; }
+    else if (first >= 0x80) return false;
+    for (unsigned i = 0; i < extra; ++i) {
+        if (offset == text.size()) return false;
+        const auto next = static_cast<uint8_t>(text[offset++]);
+        if ((next & 0xc0) != 0x80) return false;
+        codepoint = (codepoint << 6) | (next & 0x3f);
     }
-  }
-
-  for (const auto* prop_name : { STR("displayedText"), STR("TextBlock_2") }) {
-    auto displayed_text_prop = button_obj->GetPropertyByNameInChain(prop_name);
-    if (displayed_text_prop) {
-      auto obj_prop = static_cast<RC::Unreal::FObjectProperty*>(displayed_text_prop);
-      if (obj_prop) {
-        auto val_ptr = obj_prop->ContainerPtrToValuePtr<void>(button_obj);
-        if (val_ptr) {
-          auto text_block = obj_prop->GetObjectPropertyValue(val_ptr);
-          if (text_block && IsObjectValid(text_block)) {
-            auto set_text_func = text_block->GetFunctionByNameInChain(STR("SetText"));
-            if (set_text_func) {
-              struct { RC::Unreal::FText InText; } text_params{ RC::Unreal::FText(label) };
-              text_block->ProcessEvent(set_text_func, &text_params);
-            }
-          }
-        }
-      }
-    }
-  }
+    return codepoint >= minimum && codepoint <= 0x10ffff &&
+           !(codepoint >= 0xd800 && codepoint <= 0xdfff);
 }
 
-auto MenuManager::inject_runway_button(RC::Unreal::UObject *main_menu_obj) -> void {
-  if (!main_menu_obj || !IsObjectValid(main_menu_obj) ||
-      main_menu_obj->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject))
-    return;
-
-  auto vert_box = GetObjectProperty(main_menu_obj, STR("VerticalBox_158"));
-  if (!vert_box || !IsObjectValid(vert_box))
-    return;
-
-  auto settings_btn = GetObjectProperty(main_menu_obj, STR("settings"));
-  if (!settings_btn)
-    settings_btn = GetObjectProperty(main_menu_obj, STR("exitGame"));
-  if (!settings_btn)
-    settings_btn = GetObjectProperty(main_menu_obj, STR("newCampaignButton"));
-  if (!settings_btn)
-    settings_btn = GetObjectProperty(main_menu_obj, STR("onlineLevels"));
-  if (!settings_btn)
-    settings_btn = GetObjectProperty(main_menu_obj, STR("levelEditor"));
-  if (!settings_btn)
-    settings_btn = GetObjectProperty(main_menu_obj, STR("shop"));
-  if (!settings_btn)
-    settings_btn = GetObjectProperty(main_menu_obj, STR("credits"));
-  if (!settings_btn)
-    settings_btn =
-        RC::Unreal::UObjectGlobals::FindFirstOf(STR("customButton_C"));
-  if (settings_btn &&
-      settings_btn->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject))
-    settings_btn = nullptr;
-
-  if (m_runway_button && IsObjectValid(m_runway_button)) {
-    auto get_idx_func = vert_box->GetFunctionByNameInChain(STR("GetChildIndex"));
-    if (get_idx_func) {
-      struct { RC::Unreal::UObject* Content; int32_t ReturnValue{-1}; } idx_p{ m_runway_button, -1 };
-      vert_box->ProcessEvent(get_idx_func, &idx_p);
-      if (idx_p.ReturnValue >= 0) {
-        // Button is already inside VerticalBox_158. Sync visibility and opacity from game buttons.
-        if (settings_btn && IsObjectValid(settings_btn)) {
-          auto get_op = settings_btn->GetFunctionByNameInChain(STR("GetRenderOpacity"));
-          auto set_op = m_runway_button->GetFunctionByNameInChain(STR("SetRenderOpacity"));
-          if (get_op && set_op) {
-            struct { float ReturnValue{1.0f}; } op_r{};
-            settings_btn->ProcessEvent(get_op, &op_r);
-            struct { float InOpacity; } op_p{ op_r.ReturnValue };
-            m_runway_button->ProcessEvent(set_op, &op_p);
-          }
-          auto get_vis = settings_btn->GetFunctionByNameInChain(STR("GetVisibility"));
-          auto set_vis = m_runway_button->GetFunctionByNameInChain(STR("SetVisibility"));
-          if (get_vis && set_vis) {
-            struct { uint8_t ReturnValue{0}; } vis_r{};
-            settings_btn->ProcessEvent(get_vis, &vis_r);
-            struct { uint8_t InVisibility; } vis_p{ vis_r.ReturnValue };
-            m_runway_button->ProcessEvent(set_vis, &vis_p);
-          }
-        } else {
-          auto set_vis_func = m_runway_button->GetFunctionByNameInChain(STR("SetVisibility"));
-          if (set_vis_func) {
-            struct { uint8_t InVisibility; } vis_p{ 0 }; // ESlateVisibility::Visible
-            m_runway_button->ProcessEvent(set_vis_func, &vis_p);
-          }
-          auto set_op_func = m_runway_button->GetFunctionByNameInChain(STR("SetRenderOpacity"));
-          if (set_op_func) {
-            struct { float InOpacity; } op_p{ 1.0f };
-            m_runway_button->ProcessEvent(set_op_func, &op_p);
-          }
+// Steam provides UTF-8. Trim it and shorten only at a complete UTF-8 codepoint,
+// because the protocol deliberately accepts at most 32 bytes.
+std::string NormalizeDisplayName(std::string_view source) {
+    size_t first_visible = source.size();
+    size_t last_visible_end = 0;
+    for (size_t offset = 0; offset < source.size();) {
+        const size_t begin = offset;
+        uint32_t codepoint{};
+        if (!NextUtf8(source, offset, codepoint)) return {};
+        if (!IsNameWhitespace(codepoint)) {
+            first_visible = std::min(first_visible, begin);
+            last_visible_end = offset;
         }
+    }
+    if (first_visible == source.size()) return {};
+
+    const auto trimmed = source.substr(first_visible, last_visible_end - first_visible);
+    size_t safe_length = 0;
+    for (size_t offset = 0; offset < trimmed.size();) {
+        const size_t begin = offset;
+        uint32_t ignored{};
+        if (!NextUtf8(trimmed, offset, ignored) || offset > 32) break;
+        safe_length = offset;
+        (void)begin;
+    }
+    const std::string normalized{trimmed.substr(0, safe_length)};
+    return RunwayMP::valid_player_name(normalized) ? normalized : std::string{};
+}
+
+bool IsObjectValid(RC::Unreal::UObject* object) {
+    if (!object) return false;
+    constexpr auto invalid = static_cast<RC::Unreal::EObjectFlags>(
+        static_cast<uint32_t>(RC::Unreal::RF_BeginDestroyed) |
+        static_cast<uint32_t>(RC::Unreal::RF_FinishDestroyed));
+    return !object->HasAnyFlags(invalid);
+}
+
+enum class NeodashNameSource { PlayerId, OnlineSteam, CachedSteam };
+
+bool IsSteamId(std::string_view value) {
+    return value.size() == 17 && value.starts_with("7656119") &&
+           std::all_of(value.begin(), value.end(), [](unsigned char character) {
+               return character >= '0' && character <= '9';
+           });
+}
+
+// initializePlayerId first stores the online persona path, but its native
+// cached-identity branch also restores saveGameObject.displayName/playerid
+// with saveGameObject.steamId/uniqueID. Read either completed game-owned path;
+// never call initializePlayerId because it has login side effects.
+std::string NeodashSteamDisplayName(NeodashNameSource& source) {
+    source = NeodashNameSource::PlayerId;
+    auto controller = RC::Unreal::UObjectGlobals::FindFirstOf(STR("PC_MainMenu_C"));
+    if (!IsObjectValid(controller) || controller->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject)) return {};
+    auto online_property = static_cast<RC::Unreal::FBoolProperty*>(
+        controller->GetPropertyByNameInChain(STR("connectedToAnOnlineService")));
+    auto name_property = static_cast<RC::Unreal::FStrProperty*>(
+        controller->GetPropertyByNameInChain(STR("playerid")));
+    auto id_property = static_cast<RC::Unreal::FStrProperty*>(
+        controller->GetPropertyByNameInChain(STR("uniqueID")));
+    if (!online_property || !name_property || !id_property) return {};
+    const auto online_value = online_property->ContainerPtrToValuePtr<void>(controller);
+    const auto name_value = name_property->ContainerPtrToValuePtr<void>(controller);
+    const auto id_value = id_property->ContainerPtrToValuePtr<void>(controller);
+    if (!online_value || !name_value || !id_value) return {};
+    const auto& name = name_property->GetPropertyValue(name_value);
+    const auto display_name = NormalizeDisplayName(RC::to_utf8_string(
+        std::basic_string_view<TCHAR>{*name, static_cast<size_t>(name.Len())}));
+    if (display_name.empty() || display_name.starts_with("guest_")) return {};
+    if (online_property->GetPropertyValue(online_value)) {
+        source = NeodashNameSource::OnlineSteam;
+        return display_name;
+    }
+    const auto& id = id_property->GetPropertyValue(id_value);
+    const auto unique_id = RC::to_utf8_string(
+        std::basic_string_view<TCHAR>{*id, static_cast<size_t>(id.Len())});
+    if (!IsSteamId(unique_id)) return {};
+    source = NeodashNameSource::CachedSteam;
+    return display_name;
+}
+} // namespace
+MenuManager::~MenuManager() { stop_server(); }
+
+std::wstring MenuManager::mod_directory() const {
+    HMODULE module{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&ModuleAnchor), &module)) return {};
+    wchar_t path[32768]{};
+    const auto length = GetModuleFileNameW(module, path, 32768);
+    if (!length || length >= 32768) return {};
+    return std::filesystem::path(path).parent_path().parent_path().wstring();
+}
+
+bool MenuManager::start_server(int port) {
+    if (m_server_process) return false;
+    const auto directory = std::filesystem::path(mod_directory()) / L"server";
+    const auto executable = directory / L"runwaymp.exe";
+    if (!std::filesystem::is_regular_file(executable)) {
+        m_host_error = "Local server is missing. Install the complete RunwayMP package, including the server folder.";
+        return false;
+    }
+    m_server_job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!m_server_job || !SetInformationJobObject(m_server_job,
+            JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        stop_server();
+        m_host_error = "Windows could not prepare the local server process.";
+        return false;
+    }
+    // No shell or user-provided command text. HTTP stays on loopback.
+    std::wstring command = L"\"" + executable.wstring() + L"\" --config=server.cfg --enet-port=" +
+        std::to_wstring(port) + L" --http-address=127.0.0.1:3000 --name=RunwayMP";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
+                        directory.c_str(), &startup, &process)) {
+        const auto code = GetLastError();
+        stop_server();
+        m_host_error = "Could not start the local server (Windows error " + std::to_string(code) + ").";
+        return false;
+    }
+    m_server_process = process.hProcess;
+    if (!AssignProcessToJobObject(m_server_job, m_server_process) ||
+        ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
+        TerminateProcess(m_server_process, 1);
+        CloseHandle(process.hThread);
+        stop_server();
+        m_host_error = "Windows could not start the managed server. Run the server separately and use Join.";
+        return false;
+    }
+    CloseHandle(process.hThread);
+    m_host_port = port;
+    m_host_error.clear();
+    return true;
+}
+
+void MenuManager::stop_server() {
+    // This job contains only the server started by this mod, never other hosts.
+    if (m_server_job) { CloseHandle(m_server_job); m_server_job = nullptr; }
+    if (m_server_process) { CloseHandle(m_server_process); m_server_process = nullptr; }
+}
+
+void MenuManager::enqueue(Command command, uint8_t rules) {
+    std::lock_guard lock(m_mutex);
+    if (m_request.command == Command::None) m_request = {command, m_address, m_port, rules};
+}
+
+void MenuManager::refresh_display_name(NetworkManager& network, bool force) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && m_last_name_lookup != std::chrono::steady_clock::time_point{} &&
+        now - m_last_name_lookup < std::chrono::seconds(1)) return;
+    m_last_name_lookup = now;
+
+    NeodashNameSource name_source{};
+    const auto detected_name = NeodashSteamDisplayName(name_source);
+    m_display_name_source = name_source == NeodashNameSource::OnlineSteam ? "Neodash / Steam" :
+                            name_source == NeodashNameSource::CachedSteam ? "Neodash / Steam (cached)" :
+                            "Player ID";
+
+    const auto player_id = network.get_local_player_id();
+    const bool session_changed = player_id != m_last_name_player_id;
+    const bool name_changed = detected_name != m_display_name;
+    m_display_name = std::move(detected_name);
+    m_last_name_player_id = player_id;
+
+    if (network.get_state() == NetworkManager::State::Connected && !m_display_name.empty() &&
+        (force || name_changed || session_changed || m_display_name != m_last_sent_display_name)) {
+        network.set_player_name(m_display_name);
+        m_last_sent_display_name = m_display_name;
+    }
+}
+
+void MenuManager::update(NetworkManager& network) {
+    // Run before processing a Join/Host request so the initial welcome packet
+    // receives the same display name as later automatic refreshes.
+    refresh_display_name(network);
+    Request request;
+    {
+        std::lock_guard lock(m_mutex);
+        request = std::exchange(m_request, {});
+    }
+    if (m_server_process && WaitForSingleObject(m_server_process, 0) == WAIT_OBJECT_0) {
+        stop_server();
+        network.shutdown();
+        m_host_error = "Local server stopped. Check whether the UDP game port or HTTP port 3000 is already in use.";
+    }
+    switch (request.command) {
+    case Command::Join:
+        if (!RunwayMP::validate_endpoint(request.address, request.port, m_host_error)) break;
+        m_endpoint = request.address + ":" + std::to_string(request.port);
+        network.initialize(request.address, static_cast<uint16_t>(request.port), m_display_name);
+        break;
+    case Command::Host:
+        if (!RunwayMP::validate_endpoint("127.0.0.1", request.port, m_host_error)) break;
+        if (start_server(request.port)) {
+            m_endpoint = "127.0.0.1:" + std::to_string(request.port);
+            network.initialize("127.0.0.1", static_cast<uint16_t>(request.port), m_display_name);
+        }
+        break;
+    case Command::Disconnect: network.shutdown(); break;
+    case Command::SetRules: network.set_rules(request.rules); break;
+    case Command::RejoinHost:
+        if (m_server_process) network.initialize("127.0.0.1", static_cast<uint16_t>(m_host_port), m_display_name);
+        break;
+    case Command::StopHost:
+        network.shutdown();
+        stop_server();
+        m_host_error.clear();
+        break;
+    case Command::None: break;
+    }
+    // Welcome can assign a new player ID during the same tick. Send the name
+    // for that identity immediately rather than waiting for the next poll.
+    refresh_display_name(network, request.command == Command::Join || request.command == Command::Host ||
+                                       request.command == Command::RejoinHost);
+}
+
+void MenuManager::publish(const NetworkManager& network, const std::string& level,
+                         uint32_t visible, const std::string& game_status) {
+    Snapshot snapshot;
+    snapshot.state = network.get_state();
+    snapshot.player_id = network.get_local_player_id();
+    snapshot.player_name = network.get_player_name(snapshot.player_id);
+    snapshot.name_source = m_display_name_source;
+    snapshot.players = network.get_player_count();
+    snapshot.host_id = network.get_host_id();
+    snapshot.server_level = network.get_session_map();
+    snapshot.deleter_enabled = network.is_deleter_enabled();
+    snapshot.timer_enabled = network.is_timer_enabled();
+    snapshot.car_bumps_enabled = network.is_car_bumps_enabled();
+    snapshot.ping = network.get_ping_ms();
+    snapshot.visible = visible;
+    snapshot.hosting = m_server_process != nullptr;
+    snapshot.endpoint = m_endpoint;
+    snapshot.error = m_host_error.empty() ? network.get_last_error() : m_host_error;
+    snapshot.level = level;
+    snapshot.game_status = game_status;
+    std::lock_guard lock(m_mutex);
+    m_snapshot = std::move(snapshot);
+}
+
+void MenuManager::report_fault(const std::string& error) {
+    stop_server();
+    std::lock_guard lock(m_mutex);
+    m_request = {};
+    m_snapshot = {};
+    m_snapshot.faulted = true;
+    m_snapshot.state = NetworkManager::State::Failed;
+    m_snapshot.error = error;
+    m_snapshot.game_status = "Synchronization stopped after a game integration fault. Restart the game.";
+}
+
+void MenuManager::render() {
+    Snapshot snapshot;
+    bool pending;
+    {
+        std::lock_guard lock(m_mutex);
+        snapshot = m_snapshot;
+        pending = m_request.command != Command::None;
+    }
+    const bool connecting = snapshot.state == NetworkManager::State::Connecting;
+    const bool connected = snapshot.state == NetworkManager::State::Connected;
+    const bool active = connecting || connected;
+    const bool session_host = connected && snapshot.player_id != 0 &&
+                              snapshot.host_id == snapshot.player_id;
+    ImGui::PushFont(nullptr, std::max(20.0f, ImGui::GetStyle().FontSizeBase));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 7));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 9));
+    // UE4SS's outer window disables scrolling; keep our controls reachable
+    // when the debug window is smaller than the session panel.
+    ImGui::BeginChild("RunwayMPContent");
+    ImGui::PushTextWrapPos();
+    ImGui::TextUnformatted("RunwayMP");
+    ImGui::TextWrapped("One server, one shared level. The session host chooses the track. Car bumps are host-controlled and experimental.");
+    ImGui::Spacing();
+    ImGui::SeparatorText("Connection");
+    ImGui::TextUnformatted(connected ? "Connected" : connecting ? "Joining server..." : "Offline");
+    if (!snapshot.endpoint.empty()) ImGui::Text("Server: %s", snapshot.endpoint.c_str());
+    if (!snapshot.error.empty()) ImGui::TextWrapped("%s", snapshot.error.c_str());
+    if (snapshot.faulted) {
+        ImGui::TextWrapped("%s", snapshot.game_status.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::EndChild();
+        ImGui::PopStyleVar(2);
+        ImGui::PopFont();
         return;
-      }
     }
-  }
-
-  // Not in VerticalBox_158. Prepare to inject.
-  m_runway_button = nullptr;
-  m_injected_menu = main_menu_obj;
-
-  if (!settings_btn || !IsObjectValid(settings_btn))
-    return;
-
-  auto lib_class = static_cast<RC::Unreal::UClass *>(
-      RC::Unreal::UObjectGlobals::FindFirstOf(STR("WidgetBlueprintLibrary")));
-  RC::Unreal::UObject *lib_cdo =
-      lib_class ? lib_class->GetClassDefaultObject() : nullptr;
-  if (!lib_cdo) {
-    lib_cdo = RC::Unreal::UObjectGlobals::FindObject(
-        nullptr, nullptr, STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
-  }
-
-  if (vert_box && settings_btn && lib_cdo) {
-    auto create_func = lib_cdo->GetFunctionByNameInChain(STR("Create"));
-    if (create_func) {
-      auto pc = RC::Unreal::UObjectGlobals::FindFirstOf(STR("PC_MainMenu_C"));
-      if (!pc || pc->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject)) {
-        pc = RC::Unreal::UObjectGlobals::FindFirstOf(STR("PlayerController"));
-      }
-      if (pc && pc->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject))
-        pc = nullptr;
-
-      auto world_ctx = pc ? pc : main_menu_obj;
-
-      struct {
-        RC::Unreal::UObject *WorldContextObject;
-        RC::Unreal::UClass *WidgetType;
-        RC::Unreal::UObject *OwningPlayer;
-        RC::Unreal::UObject *ReturnValue;
-      } create_params{world_ctx, settings_btn->GetClassPrivate(), pc, nullptr};
-
-      lib_cdo->ProcessEvent(create_func, &create_params);
-      auto new_btn = create_params.ReturnValue;
-
-      if (new_btn && IsObjectValid(new_btn)) {
-        SetButtonLabel(new_btn, STR("RUNWAY MP"));
-
-        auto insert_child_func =
-            vert_box->GetFunctionByNameInChain(STR("InsertChildAt"));
-        RC::Unreal::UObject *slot_obj = nullptr;
-
-        if (insert_child_func) {
-          struct {
-            int32_t Index;
-            RC::Unreal::UObject *Content;
-            RC::Unreal::UObject *ReturnValue;
-          } insert_params{1, new_btn, nullptr};
-          vert_box->ProcessEvent(insert_child_func, &insert_params);
-          slot_obj = insert_params.ReturnValue;
-        }
-
-        if (!slot_obj) {
-          auto add_child_func =
-              vert_box->GetFunctionByNameInChain(STR("AddChildToVerticalBox"));
-          if (!add_child_func)
-            add_child_func =
-                vert_box->GetFunctionByNameInChain(STR("AddChild"));
-          if (add_child_func) {
-            struct {
-              RC::Unreal::UObject *Content;
-              RC::Unreal::UObject *ReturnValue;
-            } add_params{new_btn, nullptr};
-            vert_box->ProcessEvent(add_child_func, &add_params);
-            slot_obj = add_params.ReturnValue;
-          }
-        }
-
-        if (slot_obj && IsObjectValid(slot_obj)) {
-          auto set_padding_func = slot_obj->GetFunctionByNameInChain(STR("SetPadding"));
-          if (set_padding_func) {
-            struct FMargin { float Left{0.0f}, Top{-50.0f}, Right{0.0f}, Bottom{-50.0f}; };
-            struct { FMargin InPadding; } pad_params{ {0.0f, -50.0f, 0.0f, -50.0f} };
-            slot_obj->ProcessEvent(set_padding_func, &pad_params);
-          }
-        }
-
-        // Shift VerticalBox_158 up slightly (-25px) to keep all buttons perfectly framed
-        auto set_trans_func = vert_box->GetFunctionByNameInChain(STR("SetRenderTranslation"));
-        if (set_trans_func) {
-          struct FVector2D { float X{0.0f}; float Y{-25.0f}; };
-          struct { FVector2D Translation; } trans_params{ {0.0f, -25.0f} };
-          vert_box->ProcessEvent(set_trans_func, &trans_params);
-        }
-
-        m_runway_button = new_btn;
-        RC::Output::send<RC::LogLevel::Error>(
-            STR("[RunwayMP-Inject] Successfully inserted RUNWAY MP main menu button at index 1!\n"));
-      }
+    ImGui::BeginDisabled(active || pending || snapshot.hosting);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
+    ImGui::InputText("Server IPv4", m_address, sizeof(m_address));
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+    ImGui::InputInt("UDP port", &m_port, 0);
+    const bool valid = RunwayMP::validate_endpoint(m_address, m_port, m_form_error);
+    if (!valid) ImGui::TextWrapped("%s", m_form_error.c_str());
+    ImGui::BeginDisabled(!valid);
+    if (ImGui::Button("Join server")) enqueue(Command::Join);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(m_port < 1 || m_port > 65535);
+    if (ImGui::Button("Host locally")) enqueue(Command::Host);
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(pending);
+    if (active && ImGui::Button(connecting ? "Cancel connection" : "Disconnect")) enqueue(Command::Disconnect);
+    if (snapshot.hosting) {
+        ImGui::TextWrapped("Your local server is running. Friends join using your PC's LAN or VPN IPv4 address and this UDP port.");
+        if (!active && ImGui::Button("Rejoin my server")) enqueue(Command::RejoinHost);
+        if (ImGui::Button("Stop hosting and disconnect everyone")) enqueue(Command::StopHost);
     }
-  }
-}
-
-auto MenuManager::open_mp_menu(RC::Unreal::UObject *main_menu_obj, NetworkManager& net_mgr) -> void {
-  if (!main_menu_obj || !IsObjectValid(main_menu_obj))
-    return;
-
-  RC::Output::send<RC::LogLevel::Error>(
-      STR("[RunwayMP-UI] Constructing UMG Multiplayer Lobby Window with Text Input...\n"));
-
-  auto pc = RC::Unreal::UObjectGlobals::FindFirstOf(STR("PC_MainMenu_C"));
-  if (!pc || pc->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject)) {
-    pc = RC::Unreal::UObjectGlobals::FindFirstOf(STR("PlayerController"));
-  }
-  if (pc && pc->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject)) pc = nullptr;
-  auto world_ctx = pc ? pc : main_menu_obj;
-
-  auto lib_class = static_cast<RC::Unreal::UClass *>(
-      RC::Unreal::UObjectGlobals::FindFirstOf(STR("WidgetBlueprintLibrary")));
-  RC::Unreal::UObject *lib_cdo =
-      lib_class ? lib_class->GetClassDefaultObject() : nullptr;
-  if (!lib_cdo) {
-    lib_cdo = RC::Unreal::UObjectGlobals::FindObject(nullptr, nullptr, STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
-  }
-
-  if (!m_mp_menu_widget || !IsObjectValid(m_mp_menu_widget)) {
-    auto popup_class = static_cast<RC::Unreal::UClass*>(RC::Unreal::UObjectGlobals::FindObject(nullptr, nullptr, STR("/Game/mainMenu/levelEditor/confirmationPopupWidget.confirmationPopupWidget_C")));
-    if (!popup_class) popup_class = static_cast<RC::Unreal::UClass*>(RC::Unreal::UObjectGlobals::FindFirstOf(STR("confirmationPopupWidget_C")));
-    
-    if (popup_class && lib_cdo) {
-      auto create_func = lib_cdo->GetFunctionByNameInChain(STR("Create"));
-      if (create_func) {
-        struct {
-          RC::Unreal::UObject *WorldContextObject;
-          RC::Unreal::UClass *WidgetType;
-          RC::Unreal::UObject *OwningPlayer;
-          RC::Unreal::UObject *ReturnValue;
-        } create_params{world_ctx, popup_class, pc, nullptr};
-        lib_cdo->ProcessEvent(create_func, &create_params);
-        m_mp_menu_widget = create_params.ReturnValue;
-      }
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+    ImGui::SeparatorText("Session");
+    if (connected) {
+        ImGui::Text("Driving as: %s", snapshot.player_name.c_str());
+        if (!snapshot.name_source.empty()) ImGui::Text("Name source: %s", snapshot.name_source.c_str());
+        ImGui::Text("Player %u  |  %u online  |  %u ms", snapshot.player_id, snapshot.players, snapshot.ping);
+        ImGui::Text("Remote cars on this level: %u", snapshot.visible);
+        ImGui::Text("Session host: player %u%s", snapshot.host_id,
+                    snapshot.host_id == snapshot.player_id ? " (you)" : "");
+        ImGui::Text("Server level: %s", snapshot.server_level.empty() ? "Waiting for host" : snapshot.server_level.c_str());
     }
-  }
-
-  if (!m_mp_menu_widget || !IsObjectValid(m_mp_menu_widget)) {
-    RC::Output::send<RC::LogLevel::Error>(STR("[RunwayMP-UI] Failed to spawn confirmationPopupWidget_C!\n"));
-    return;
-  }
-
-  auto add_to_viewport_func = m_mp_menu_widget->GetFunctionByNameInChain(STR("AddToViewport"));
-  if (add_to_viewport_func) {
-    struct { int32_t ZOrder; } params{100};
-    m_mp_menu_widget->ProcessEvent(add_to_viewport_func, &params);
-  }
-
-  auto widget_tree_prop = m_mp_menu_widget->GetPropertyByNameInChain(STR("WidgetTree"));
-  RC::Unreal::UObject* widget_tree = nullptr;
-  if (widget_tree_prop) {
-    auto obj_prop = static_cast<RC::Unreal::FObjectProperty*>(widget_tree_prop);
-    if (obj_prop) {
-      auto val_ptr = obj_prop->ContainerPtrToValuePtr<void>(m_mp_menu_widget);
-      if (val_ptr) {
-        widget_tree = obj_prop->GetObjectPropertyValue(val_ptr);
-      }
-    }
-  }
-
-  // Expand SizeBox_4 so all content fits comfortably inside the popup window
-  auto size_box_4 = GetObjectProperty(m_mp_menu_widget, STR("SizeBox_4"));
-  if (size_box_4 && IsObjectValid(size_box_4)) {
-    auto set_max_w = size_box_4->GetFunctionByNameInChain(STR("SetMaxDesiredWidth"));
-    if (set_max_w) {
-      struct { float InMaxDesiredWidth; } w_params{ 3400.0f };
-      size_box_4->ProcessEvent(set_max_w, &w_params);
-    }
-    auto set_max_h = size_box_4->GetFunctionByNameInChain(STR("SetMaxDesiredHeight"));
-    if (set_max_h) {
-      struct { float InMaxDesiredHeight; } h_params{ 900.0f };
-      size_box_4->ProcessEvent(set_max_h, &h_params);
-    }
-  }
-
-  auto spawn_internal_widget = [&](const wchar_t* class_name) -> RC::Unreal::UObject* {
-    std::wstring path = STR("/Script/UMG.");
-    path += class_name;
-    auto uclass = static_cast<RC::Unreal::UClass*>(RC::Unreal::UObjectGlobals::FindObject(nullptr, nullptr, path.c_str()));
-    if (uclass && widget_tree && IsObjectValid(widget_tree)) {
-      auto construct_func = widget_tree->GetFunctionByNameInChain(STR("ConstructWidget"));
-      if (construct_func) {
-        struct {
-          RC::Unreal::UClass* WidgetClass;
-          RC::Unreal::FName WidgetName;
-          RC::Unreal::UObject* ReturnValue;
-        } c_params{uclass, RC::Unreal::FName{}, nullptr};
-        widget_tree->ProcessEvent(construct_func, &c_params);
-        if (c_params.ReturnValue) return c_params.ReturnValue;
-      }
-    }
-    if (uclass) {
-      RC::Unreal::FStaticConstructObjectParameters params{uclass, widget_tree ? widget_tree : m_mp_menu_widget};
-      return RC::Unreal::UObjectGlobals::StaticConstructObject(params);
-    }
-    return nullptr;
-  };
-
-  // Create IP and Port textboxes
-  if (!m_ip_input_widget || !IsObjectValid(m_ip_input_widget)) {
-    m_ip_input_widget = spawn_internal_widget(STR("EditableTextBox"));
-    if (!m_ip_input_widget) m_ip_input_widget = spawn_internal_widget(STR("EditableText"));
-
-    if (m_ip_input_widget) {
-      auto set_text_func = m_ip_input_widget->GetFunctionByNameInChain(STR("SetText"));
-      if (set_text_func) {
-        struct { RC::Unreal::FText InText; } text_params{ RC::Unreal::FText(STR("127.0.0.1")) };
-        m_ip_input_widget->ProcessEvent(set_text_func, &text_params);
-      }
-      auto set_hint_func = m_ip_input_widget->GetFunctionByNameInChain(STR("SetHintText"));
-      if (set_hint_func) {
-        struct { RC::Unreal::FText InHintText; } hint_params{ RC::Unreal::FText(STR("SERVER IP")) };
-        m_ip_input_widget->ProcessEvent(set_hint_func, &hint_params);
-      }
-      auto set_just_func = m_ip_input_widget->GetFunctionByNameInChain(STR("SetJustification"));
-      if (set_just_func) {
-        struct { uint8_t InJustification; } just_params{ 1 }; // ETextJustify::Center
-        m_ip_input_widget->ProcessEvent(set_just_func, &just_params);
-      }
-    }
-  }
-
-  if (!m_port_input_widget || !IsObjectValid(m_port_input_widget)) {
-    m_port_input_widget = spawn_internal_widget(STR("EditableTextBox"));
-    if (!m_port_input_widget) m_port_input_widget = spawn_internal_widget(STR("EditableText"));
-
-    if (m_port_input_widget) {
-      auto set_text_func = m_port_input_widget->GetFunctionByNameInChain(STR("SetText"));
-      if (set_text_func) {
-        struct { RC::Unreal::FText InText; } text_params{ RC::Unreal::FText(STR("7777")) };
-        m_port_input_widget->ProcessEvent(set_text_func, &text_params);
-      }
-      auto set_hint_func = m_port_input_widget->GetFunctionByNameInChain(STR("SetHintText"));
-      if (set_hint_func) {
-        struct { RC::Unreal::FText InHintText; } hint_params{ RC::Unreal::FText(STR("PORT")) };
-        m_port_input_widget->ProcessEvent(set_hint_func, &hint_params);
-      }
-      auto set_just_func = m_port_input_widget->GetFunctionByNameInChain(STR("SetJustification"));
-      if (set_just_func) {
-        struct { uint8_t InJustification; } just_params{ 1 }; // ETextJustify::Center
-        m_port_input_widget->ProcessEvent(set_just_func, &just_params);
-      }
-    }
-  }
-
-  m_connect_button_widget = GetObjectProperty(m_mp_menu_widget, STR("yes"));
-  m_back_button_widget = GetObjectProperty(m_mp_menu_widget, STR("no"));
-  m_status_text_widget = GetObjectProperty(m_mp_menu_widget, STR("message"));
-
-  if (m_connect_button_widget) {
-    SetButtonLabel(m_connect_button_widget, STR("CONNECT"));
-  }
-
-  if (m_back_button_widget) {
-    SetButtonLabel(m_back_button_widget, STR("BACK"));
-  }
-
-  if (m_status_text_widget) {
-    auto set_text_func = m_status_text_widget->GetFunctionByNameInChain(STR("SetText"));
-    if (set_text_func) {
-      struct { RC::Unreal::FText InText; } text_params{ RC::Unreal::FText(STR("RUNWAY MULTIPLAYER")) };
-      m_status_text_widget->ProcessEvent(set_text_func, &text_params);
-    }
-
-    auto apply_textbox_style = [&](RC::Unreal::UObject* tb, int32_t font_size) {
-      if (!tb || !IsObjectValid(tb)) return;
-      auto font_prop_src = m_status_text_widget->GetPropertyByNameInChain(STR("Font"));
-      auto style_prop = tb->GetPropertyByNameInChain(STR("WidgetStyle"));
-      if (style_prop) {
-        auto style_base = reinterpret_cast<uint8_t*>(style_prop->ContainerPtrToValuePtr<void>(tb));
-        if (style_base) {
-          auto class_name = tb->GetClassPrivate()->GetName();
-          if (class_name == STR("EditableTextBox")) {
-            // Font at 0x0238
-            if (font_prop_src) {
-              auto src_ptr = font_prop_src->ContainerPtrToValuePtr<void>(m_status_text_widget);
-              if (src_ptr) {
-                font_prop_src->CopyCompleteValue(style_base + 0x0238, src_ptr);
-                *reinterpret_cast<int32_t*>(style_base + 0x0238 + 0x0048) = font_size;
-              }
-            }
-
-            // Foreground text color (In-Game Neon Cyan #A7F0FF) at 0x0290
-            struct FLinearColor { float R, G, B, A; };
-            *reinterpret_cast<FLinearColor*>(style_base + 0x0290) = { 0.384314f, 0.870588f, 1.0f, 1.0f };
-            *reinterpret_cast<uint8_t*>(style_base + 0x0290 + 0x0010) = 0; // UseColor_Specified
-
-            // Normal Background (Level Editor Dark Charcoal #3D3D3D) at 0x0028
-            *reinterpret_cast<FLinearColor*>(style_base + 0x0028) = { 0.046875f, 0.046875f, 0.046875f, 0.85f };
-            *reinterpret_cast<uint8_t*>(style_base + 0x0028 + 0x0010) = 0;
-
-            // Hovered Background at 0x00B0
-            *reinterpret_cast<FLinearColor*>(style_base + 0x00B0) = { 0.08f, 0.16f, 0.28f, 0.95f };
-            *reinterpret_cast<uint8_t*>(style_base + 0x00B0 + 0x0010) = 0;
-
-            // Focused Background at 0x0138
-            *reinterpret_cast<FLinearColor*>(style_base + 0x0138) = { 0.04f, 0.20f, 0.35f, 1.0f };
-            *reinterpret_cast<uint8_t*>(style_base + 0x0138 + 0x0010) = 0;
-
-            // Internal Padding at 0x0228
-            struct FMargin { float Left{20.0f}, Top{12.0f}, Right{20.0f}, Bottom{12.0f}; };
-            *reinterpret_cast<FMargin*>(style_base + 0x0228) = { 20.0f, 12.0f, 20.0f, 12.0f };
-          } else {
-            // EditableText
-            if (font_prop_src) {
-              auto src_ptr = font_prop_src->ContainerPtrToValuePtr<void>(m_status_text_widget);
-              if (src_ptr) {
-                font_prop_src->CopyCompleteValue(style_base + 0x0008, src_ptr);
-                *reinterpret_cast<int32_t*>(style_base + 0x0008 + 0x0048) = font_size;
-              }
-            }
-            struct FLinearColor { float R, G, B, A; };
-            *reinterpret_cast<FLinearColor*>(style_base + 0x0060) = { 0.384314f, 0.870588f, 1.0f, 1.0f };
-            *reinterpret_cast<uint8_t*>(style_base + 0x0060 + 0x0010) = 0;
-          }
-        }
-      }
-    };
-
-    apply_textbox_style(m_ip_input_widget, 52);
-    apply_textbox_style(m_port_input_widget, 52);
-  }
-
-  // Create dedicated server status text block
-  if (!m_server_status_text_widget || !IsObjectValid(m_server_status_text_widget)) {
-    m_server_status_text_widget = spawn_internal_widget(STR("TextBlock"));
-  }
-
-  if (m_server_status_text_widget && IsObjectValid(m_server_status_text_widget)) {
-    auto set_text_func = m_server_status_text_widget->GetFunctionByNameInChain(STR("SetText"));
-    if (set_text_func) {
-      std::wstring target_ip_w(m_server_ip.begin(), m_server_ip.end());
-      std::wstring status_str = net_mgr.is_connected()
-          ? (STR("STATUS: CONNECTED (") + target_ip_w + STR(":") + std::to_wstring(m_server_port) + STR(")"))
-          : STR("STATUS: DISCONNECTED");
-      struct { RC::Unreal::FText InText; } text_params{ RC::Unreal::FText(status_str.c_str()) };
-      m_server_status_text_widget->ProcessEvent(set_text_func, &text_params);
-    }
-    if (m_status_text_widget) {
-      auto font_prop_src = m_status_text_widget->GetPropertyByNameInChain(STR("Font"));
-      auto font_prop_dst = m_server_status_text_widget->GetPropertyByNameInChain(STR("Font"));
-      if (font_prop_src && font_prop_dst) {
-        auto src_ptr = font_prop_src->ContainerPtrToValuePtr<void>(m_status_text_widget);
-        auto dst_ptr = font_prop_dst->ContainerPtrToValuePtr<void>(m_server_status_text_widget);
-        if (src_ptr && dst_ptr) {
-          font_prop_dst->CopyCompleteValue(dst_ptr, src_ptr);
-          *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(dst_ptr) + 0x0048) = 38; // Font size 38
-        }
-      }
-      auto col_prop_dst = m_server_status_text_widget->GetPropertyByNameInChain(STR("ColorAndOpacity"));
-      if (col_prop_dst) {
-        auto col_ptr = reinterpret_cast<uint8_t*>(col_prop_dst->ContainerPtrToValuePtr<void>(m_server_status_text_widget));
-        if (col_ptr) {
-          struct FLinearColor { float R, G, B, A; };
-          *reinterpret_cast<FLinearColor*>(col_ptr) = { 0.2f, 0.95f, 0.55f, 1.0f }; // Soft Neon Mint
-        }
-      }
-    }
-    auto set_just_func = m_server_status_text_widget->GetFunctionByNameInChain(STR("SetJustification"));
-    if (set_just_func) {
-      struct { uint8_t InJustification; } just_params{ 1 }; // Center
-      m_server_status_text_widget->ProcessEvent(set_just_func, &just_params);
-    }
-  }
-
-  RC::Unreal::UObject* vert_box = nullptr;
-  if (m_status_text_widget && IsObjectValid(m_status_text_widget)) {
-    auto get_parent_func = m_status_text_widget->GetFunctionByNameInChain(STR("GetParent"));
-    if (get_parent_func) {
-      struct { RC::Unreal::UObject* ReturnValue{nullptr}; } p_params{};
-      m_status_text_widget->ProcessEvent(get_parent_func, &p_params);
-      vert_box = p_params.ReturnValue;
-    }
-  }
-
-  if (!vert_box) {
-    vert_box = GetObjectProperty(m_mp_menu_widget, STR("VerticalBox_241"));
-  }
-
-  // Retrieve button row (HorizontalBox_74) through the button's parent hierarchy
-  RC::Unreal::UObject* btn_box = nullptr;
-  if (m_connect_button_widget && IsObjectValid(m_connect_button_widget)) {
-    auto get_p = m_connect_button_widget->GetFunctionByNameInChain(STR("GetParent"));
-    if (get_p) {
-      struct { RC::Unreal::UObject* ReturnValue{nullptr}; } p1{};
-      m_connect_button_widget->ProcessEvent(get_p, &p1);
-      if (p1.ReturnValue) {
-        struct { RC::Unreal::UObject* ReturnValue{nullptr}; } p2{};
-        p1.ReturnValue->ProcessEvent(get_p, &p2);
-        btn_box = p2.ReturnValue;
-      }
-    }
-  }
-
-  // Create input row HorizontalBox containing IP and Port boxes
-  auto input_row = spawn_internal_widget(STR("HorizontalBox"));
-  if (input_row && m_ip_input_widget && m_port_input_widget) {
-    auto add_child_h = input_row->GetFunctionByNameInChain(STR("AddChildToHorizontalBox"));
-    if (!add_child_h) add_child_h = input_row->GetFunctionByNameInChain(STR("AddChild"));
-    if (add_child_h) {
-      // Add IP textbox (Weight 2.0)
-      struct { RC::Unreal::UObject* Content; RC::Unreal::UObject* ReturnValue; } ip_p{ m_ip_input_widget, nullptr };
-      input_row->ProcessEvent(add_child_h, &ip_p);
-      if (ip_p.ReturnValue && IsObjectValid(ip_p.ReturnValue)) {
-        auto set_size = ip_p.ReturnValue->GetFunctionByNameInChain(STR("SetSize"));
-        if (set_size) {
-          struct FSlateChildSize { float Value{2.0f}; uint8_t SizeRule{1}; };
-          struct { FSlateChildSize InSize; } size_params{ {2.0f, 1} };
-          ip_p.ReturnValue->ProcessEvent(set_size, &size_params);
-        }
-        auto set_pad = ip_p.ReturnValue->GetFunctionByNameInChain(STR("SetPadding"));
-        if (set_pad) {
-          struct FMargin { float Left{0.0f}, Top{0.0f}, Right{0.0f}, Bottom{0.0f}; };
-          struct { FMargin InPadding; } pad_params{ {0.0f, 0.0f, 30.0f, 0.0f} };
-          ip_p.ReturnValue->ProcessEvent(set_pad, &pad_params);
-        }
-      }
-
-      // Add Port textbox (Weight 1.0)
-      struct { RC::Unreal::UObject* Content; RC::Unreal::UObject* ReturnValue; } port_p{ m_port_input_widget, nullptr };
-      input_row->ProcessEvent(add_child_h, &port_p);
-      if (port_p.ReturnValue && IsObjectValid(port_p.ReturnValue)) {
-        auto set_size = port_p.ReturnValue->GetFunctionByNameInChain(STR("SetSize"));
-        if (set_size) {
-          struct FSlateChildSize { float Value{1.0f}; uint8_t SizeRule{1}; };
-          struct { FSlateChildSize InSize; } size_params{ {1.0f, 1} };
-          port_p.ReturnValue->ProcessEvent(set_size, &size_params);
-        }
-      }
-    }
-  }
-
-  if (vert_box && IsObjectValid(vert_box)) {
-    RC::Output::send<RC::LogLevel::Error>(STR("[RunwayMP-UI] Reconstructing VerticalBox container layout with buttons...\n"));
-
-    // Clear existing children so Slate builds the exact 4-tier stack without overlap
-    auto clear_func = vert_box->GetFunctionByNameInChain(STR("ClearChildren"));
-    if (clear_func) {
-      vert_box->ProcessEvent(clear_func, nullptr);
-    }
-
-    auto add_child_vb = [&](RC::Unreal::UObject* widget, float top_p, float bot_p, float left_p, float right_p, float fill_w) {
-      if (!widget || !IsObjectValid(widget)) return;
-      auto add_func = vert_box->GetFunctionByNameInChain(STR("AddChildToVerticalBox"));
-      if (!add_func) add_func = vert_box->GetFunctionByNameInChain(STR("AddChild"));
-      if (add_func) {
-        struct { RC::Unreal::UObject* Content; RC::Unreal::UObject* ReturnValue; } params{ widget, nullptr };
-        vert_box->ProcessEvent(add_func, &params);
-        auto slot = params.ReturnValue;
-        if (slot && IsObjectValid(slot)) {
-          auto set_pad_func = slot->GetFunctionByNameInChain(STR("SetPadding"));
-          if (set_pad_func) {
-            struct FMargin { float Left{0.0f}, Top{0.0f}, Right{0.0f}, Bottom{0.0f}; };
-            struct { FMargin InPadding; } pad_params{{left_p, top_p, right_p, bot_p}};
-            slot->ProcessEvent(set_pad_func, &pad_params);
-          }
-          auto set_align_h_func = slot->GetFunctionByNameInChain(STR("SetHorizontalAlignment"));
-          if (set_align_h_func) {
-            struct { uint8_t InHorizontalAlignment; } align_params{ 2 }; // HAlign_Fill
-            slot->ProcessEvent(set_align_h_func, &align_params);
-          }
-          auto set_align_v_func = slot->GetFunctionByNameInChain(STR("SetVerticalAlignment"));
-          if (set_align_v_func) {
-            struct { uint8_t InVerticalAlignment; } align_params{ 1 }; // VAlign_Center
-            slot->ProcessEvent(set_align_v_func, &align_params);
-          }
-          auto set_size_func = slot->GetFunctionByNameInChain(STR("SetSize"));
-          if (set_size_func) {
-            struct FSlateChildSize { float Value{1.0f}; uint8_t SizeRule{1}; };
-            struct { FSlateChildSize InSize; } size_params{ {fill_w, 1} };
-            slot->ProcessEvent(set_size_func, &size_params);
-          }
-        }
-      }
-    };
-
-    // 1. Header Title (Clear of the top frame bar)
-    add_child_vb(m_status_text_widget, 70.0f, 5.0f, 0.0f, 0.0f, 1.0f);
-
-    // 2. Dedicated Server Status Text
-    add_child_vb(m_server_status_text_widget, 5.0f, 10.0f, 0.0f, 0.0f, 0.7f);
-
-    // 3. IP + Port Input Row
-    add_child_vb(input_row ? input_row : m_ip_input_widget, 10.0f, 15.0f, 250.0f, 250.0f, 1.2f);
-
-    // 4. Back & Connect Button Row (80px bottom padding so buttons sit cleanly above the bottom frame bar)
-    if (btn_box) {
-      add_child_vb(btn_box, 15.0f, 80.0f, 0.0f, 0.0f, 1.0f);
-    }
-  }
-
-  m_in_mp_menu = true;
-  RC::Output::send<RC::LogLevel::Error>(STR("[RunwayMP-UI] MP Menu widgets presented on confirmationPopupWidget_C!\n"));
-}
-
-auto MenuManager::close_mp_menu(RC::Unreal::UObject* main_menu_obj) -> void {
-  m_in_mp_menu = false;
-  auto remove_widget = [](RC::Unreal::UObject* widget) {
-    if (widget && IsObjectValid(widget)) {
-      auto remove_func = widget->GetFunctionByNameInChain(STR("RemoveFromParent"));
-      if (remove_func) {
-        widget->ProcessEvent(remove_func, nullptr);
-      }
-    }
-  };
-
-  if (m_mp_menu_widget && IsObjectValid(m_mp_menu_widget)) {
-    remove_widget(m_mp_menu_widget);
-  }
-
-  if (main_menu_obj && IsObjectValid(main_menu_obj)) {
-    auto set_vis_func = main_menu_obj->GetFunctionByNameInChain(STR("SetVisibility"));
-    if (set_vis_func) {
-      struct { uint8_t InVisibility; } vis_params{ 0 }; // ESlateVisibility::Visible
-      main_menu_obj->ProcessEvent(set_vis_func, &vis_params);
-    }
-  }
-}
-
-auto MenuManager::update(NetworkManager& net_mgr) -> void {
-  auto pc = RC::Unreal::UObjectGlobals::FindFirstOf(STR("PlayerController"));
-  if (pc && !pc->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject) && IsObjectValid(pc)) {
-    auto pc_name = pc->GetClassPrivate()->GetName();
-    if (pc_name != STR("PC_MainMenu_C")) {
-      // In gameplay level: do not search or touch main menu widgets
-      m_runway_button = nullptr;
-      m_injected_menu = nullptr;
-      return;
-    }
-  }
-
-  m_update_counter++;
-
-  RC::Unreal::UObject* active_main_menu = nullptr;
-  auto hud_obj = RC::Unreal::UObjectGlobals::FindFirstOf(STR("HUD_MainMenu_C"));
-  if (hud_obj && !hud_obj->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject)) {
-    auto active_menu_prop = hud_obj->GetPropertyByNameInChain(STR("activeMenuWidget"));
-    if (active_menu_prop) {
-      auto obj_prop = static_cast<RC::Unreal::FObjectProperty *>(active_menu_prop);
-      if (obj_prop) {
-        auto val_ptr = obj_prop->ContainerPtrToValuePtr<void>(hud_obj);
-        if (val_ptr) {
-          auto menu = obj_prop->GetObjectPropertyValue(val_ptr);
-          if (menu && !menu->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject) && IsObjectValid(menu)) {
-            if (menu->GetClassPrivate()->GetName() == STR("mainMenuWidget_C")) {
-              active_main_menu = menu;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  if (!active_main_menu) {
-    active_main_menu = RC::Unreal::UObjectGlobals::FindFirstOf(STR("mainMenuWidget_C"));
-  }
-
-  if (m_update_counter % 15 == 0) {
-    if (active_main_menu && !active_main_menu->HasAnyFlags(RC::Unreal::RF_ClassDefaultObject) && IsObjectValid(active_main_menu)) {
-      inject_runway_button(active_main_menu);
-    }
-  }
-
-  if (IsObjectValid(m_runway_button) && active_main_menu && IsObjectValid(active_main_menu)) {
-    auto settings_btn = GetObjectProperty(active_main_menu, STR("settings"));
-    if (!settings_btn) settings_btn = GetObjectProperty(active_main_menu, STR("exitGame"));
-    if (settings_btn && IsObjectValid(settings_btn)) {
-      auto get_op = settings_btn->GetFunctionByNameInChain(STR("GetRenderOpacity"));
-      auto set_op = m_runway_button->GetFunctionByNameInChain(STR("SetRenderOpacity"));
-      if (get_op && set_op) {
-        struct { float ReturnValue{1.0f}; } op_r{};
-        settings_btn->ProcessEvent(get_op, &op_r);
-        struct { float InOpacity; } op_p{ op_r.ReturnValue };
-        m_runway_button->ProcessEvent(set_op, &op_p);
-      }
-      auto get_vis = settings_btn->GetFunctionByNameInChain(STR("GetVisibility"));
-      auto set_vis = m_runway_button->GetFunctionByNameInChain(STR("SetVisibility"));
-      if (get_vis && set_vis) {
-        struct { uint8_t ReturnValue{0}; } vis_r{};
-        settings_btn->ProcessEvent(get_vis, &vis_r);
-        struct { uint8_t InVisibility; } vis_p{ vis_r.ReturnValue };
-        m_runway_button->ProcessEvent(set_vis, &vis_p);
-      }
-    }
-
-    auto vert_box = GetObjectProperty(active_main_menu, STR("VerticalBox_158"));
-    if (vert_box && IsObjectValid(vert_box)) {
-      auto set_trans_func = vert_box->GetFunctionByNameInChain(STR("SetRenderTranslation"));
-      if (set_trans_func) {
-        struct FVector2D { float X{0.0f}; float Y{-25.0f}; };
-        struct { FVector2D Translation; } trans_params{ {0.0f, -25.0f} };
-        vert_box->ProcessEvent(set_trans_func, &trans_params);
-      }
-    }
-  }
-
-  if (IsObjectValid(m_runway_button)) {
-    auto check_btn_hover = [](RC::Unreal::UObject *btn) -> bool {
-      if (!btn || !IsObjectValid(btn)) return false;
-      auto is_hovered_func = btn->GetFunctionByNameInChain(STR("IsHovered"));
-      if (is_hovered_func) {
-        struct { bool ReturnValue{false}; } hover_params{};
-        btn->ProcessEvent(is_hovered_func, &hover_params);
-        if (hover_params.ReturnValue) return true;
-      }
-      auto prop = btn->GetPropertyByNameInChain(STR("isHovered"));
-      if (!prop) prop = btn->GetPropertyByNameInChain(STR("bIsHovered"));
-      if (prop) {
-        auto bool_prop = static_cast<RC::Unreal::FBoolProperty *>(prop);
-        if (bool_prop) return bool_prop->GetPropertyValue(bool_prop->ContainerPtrToValuePtr<void>(btn));
-      }
-      return false;
-    };
-
-    static bool was_key_down = false;
-    bool is_key_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
-                       (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0 ||
-                       (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
-
-    if (!m_in_mp_menu) {
-      if (check_btn_hover(m_runway_button) && is_key_down && !was_key_down) {
-        if (active_main_menu) {
-          open_mp_menu(active_main_menu, net_mgr);
+    if (!snapshot.level.empty()) ImGui::Text("Level: %s", snapshot.level.c_str());
+    ImGui::TextWrapped("%s", snapshot.game_status.c_str());
+    if (connected) {
+        ImGui::Spacing();
+        ImGui::SeparatorText("Server rules");
+        if (session_host) {
+            ImGui::BeginDisabled(pending);
+            bool deleter = snapshot.deleter_enabled, timer = snapshot.timer_enabled;
+            bool car_bumps = snapshot.car_bumps_enabled;
+            const auto rules = [&]() {
+                return static_cast<uint8_t>((deleter ? RunwayProtocol::DeleterEnabled : 0) |
+                                            (timer ? RunwayProtocol::TimerEnabled : 0) |
+                                            (car_bumps ? RunwayProtocol::CarBumpsEnabled : 0));
+            };
+            if (ImGui::Checkbox("Deleter enabled", &deleter))
+                enqueue(Command::SetRules, rules());
+            if (ImGui::Checkbox("Race timer enabled", &timer))
+                enqueue(Command::SetRules, rules());
+            if (ImGui::Checkbox("Car bumps (experimental)", &car_bumps))
+                enqueue(Command::SetRules, rules());
+            ImGui::EndDisabled();
+            ImGui::TextWrapped("Disabling is immediate. Re-enabling the deleter takes effect on your next restart.");
         } else {
-          RC::Output::send<RC::LogLevel::Error>(STR("[RunwayMP-UI] Failed to find mainMenuWidget_C for open_mp_menu!\n"));
+            ImGui::Text("Deleter: %s", snapshot.deleter_enabled ? "Enabled" : "Disabled");
+            ImGui::Text("Race timer: %s", snapshot.timer_enabled ? "Enabled" : "Disabled");
+            ImGui::Text("Car bumps: %s", snapshot.car_bumps_enabled ? "Enabled (experimental)" : "Disabled");
         }
-      }
-    } else {
-      if (check_btn_hover(m_connect_button_widget) && is_key_down && !was_key_down) {
-        std::string target_ip = m_server_ip;
-        int target_port = m_server_port;
-
-        if (m_ip_input_widget && IsObjectValid(m_ip_input_widget)) {
-          auto get_text_func = m_ip_input_widget->GetFunctionByNameInChain(STR("GetText"));
-          if (get_text_func) {
-            struct { RC::Unreal::FText ReturnValue{}; } text_params{};
-            m_ip_input_widget->ProcessEvent(get_text_func, &text_params);
-            std::wstring ip_wstr = text_params.ReturnValue.ToString();
-            if (!ip_wstr.empty()) {
-              target_ip = std::string(ip_wstr.begin(), ip_wstr.end());
-            }
-          }
-        }
-
-        if (m_port_input_widget && IsObjectValid(m_port_input_widget)) {
-          auto get_text_func = m_port_input_widget->GetFunctionByNameInChain(STR("GetText"));
-          if (get_text_func) {
-            struct { RC::Unreal::FText ReturnValue{}; } text_params{};
-            m_port_input_widget->ProcessEvent(get_text_func, &text_params);
-            std::wstring port_wstr = text_params.ReturnValue.ToString();
-            if (!port_wstr.empty()) {
-              try {
-                target_port = std::stoi(port_wstr);
-              } catch (...) {}
-            }
-          }
-        }
-
-        if (!net_mgr.is_connected()) {
-          std::wstring target_ip_w(target_ip.begin(), target_ip.end());
-          RC::Output::send<RC::LogLevel::Error>(STR("[RunwayMP-UI] Connecting to {}:{}...\n"), target_ip_w.c_str(), target_port);
-          net_mgr.initialize(target_ip, target_port);
-
-          if (m_server_status_text_widget && IsObjectValid(m_server_status_text_widget)) {
-            auto set_text_func = m_server_status_text_widget->GetFunctionByNameInChain(STR("SetText"));
-            if (set_text_func) {
-              std::wstring status_str = STR("STATUS: CONNECTED (") + target_ip_w + STR(":") + std::to_wstring(target_port) + STR(")");
-              struct { RC::Unreal::FText InText; } text_params{ RC::Unreal::FText(status_str.c_str()) };
-              m_server_status_text_widget->ProcessEvent(set_text_func, &text_params);
-            }
-          }
-        }
-      }
-
-      if (check_btn_hover(m_back_button_widget) && is_key_down && !was_key_down) {
-        RC::Output::send<RC::LogLevel::Error>(STR("[RunwayMP-UI] Closing UMG Multiplayer Lobby Window...\n"));
-        close_mp_menu(m_injected_main_menu);
-      }
     }
-    was_key_down = is_key_down;
-  }
+    ImGui::Spacing();
+    ImGui::SeparatorText("Play together");
+    ImGui::TextWrapped("1. The host chooses a level in Neodash.\n2. Everyone selects the Server level shown above. Other tracks cannot participate in this session.\n3. Pause and reset affect only your game. Other drivers continue.");
+    ImGui::TextWrapped("Automatic level travel and synchronized race starts are not enabled yet. For internet play, use a reachable server or a shared VPN; direct hosting needs the UDP game port forwarded.");
+    ImGui::PopTextWrapPos();
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopFont();
 }

@@ -5,7 +5,11 @@ out/
 bin/
 dist/
 .cache/
+.gocache/
 vcpkg_installed/
+.xmake/
+Binaries/
+Intermediates/
 
 # IDE / Editor configuration
 .vscode/

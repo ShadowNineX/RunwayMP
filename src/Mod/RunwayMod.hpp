@@ -17,7 +17,9 @@ public:
     auto on_cpp_mods_loaded() -> void override;
 
 private:
-    bool m_unreal_initialized{false};
+    void game_tick();
+    bool m_integration_failed{false};
+    RC::Unreal::Hook::GlobalCallbackId m_tick_hook_id{RC::Unreal::Hook::ERROR_ID};
     NetworkManager m_net_mgr;
     MenuManager m_menu_mgr;
     EntityManager m_entity_mgr;
