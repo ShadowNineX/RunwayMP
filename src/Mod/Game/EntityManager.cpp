@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <utility>
@@ -213,6 +214,92 @@ RC::StringType GetCurrentLevelName(RC::Unreal::FWeakObjectPtr& game_instance)
         static_cast<RC::Unreal::FStrProperty*>(name_property)
             ->GetPropertyValue(name_value);
     return { *level_name, static_cast<size_t>(level_name.Len()) };
+}
+
+// Blueprint level IDs own FString and TArray storage.  The generated SDK has
+// disagreed about their total size between dumps, so travel copies the live
+// reflected value instead of treating FlevelID as a C++ packet.
+class ReflectedParameters
+{
+public:
+    explicit ReflectedParameters(RC::Unreal::UFunction* function) : m_function(function)
+    {
+        if (!function || function->GetPropertiesSize() <= 0 ||
+            function->GetPropertiesSize() > 64 * 1024)
+            return;
+        m_data.resize(function->GetPropertiesSize());
+        for (auto property : function->ForEachProperty())
+            if (property->HasAnyPropertyFlags(RC::Unreal::CPF_Parm))
+                property->InitializeValue_InContainer(m_data.data());
+    }
+
+    ~ReflectedParameters()
+    {
+        if (m_data.empty() || !m_function)
+            return;
+        for (auto property : m_function->ForEachProperty())
+            if (property->HasAnyPropertyFlags(RC::Unreal::CPF_Parm))
+                property->DestroyValue_InContainer(m_data.data());
+    }
+
+    void* data() { return m_data.empty() ? nullptr : m_data.data(); }
+
+private:
+    RC::Unreal::UFunction* m_function{};
+    std::vector<uint8_t> m_data;
+};
+
+bool LevelIdMatches(RC::Unreal::FStructProperty* level_property, void* level_value,
+                    const std::string& requested_id)
+{
+    if (!level_property || !level_value || requested_id.empty())
+        return false;
+    auto level_struct = level_property->GetStruct().Get();
+    if (!level_struct)
+        return false;
+    auto name_base = level_struct->GetPropertyByNameInChain(
+        STR("levelName_16_56B9FAFA4240C9D92AB904AE3B064569"));
+    if (!name_base || !name_base->IsA<RC::Unreal::FStrProperty>())
+        return false;
+    auto name_property = static_cast<RC::Unreal::FStrProperty*>(name_base);
+    auto name_value = name_property->ContainerPtrToValuePtr<void>(level_value);
+    if (!name_value)
+        return false;
+    const auto& name = name_property->GetPropertyValue(name_value);
+    return RC::to_utf8_string(std::basic_string_view<TCHAR>{
+               *name, static_cast<size_t>(name.Len())}) == requested_id;
+}
+
+bool CopyApprovedLevelId(RC::Unreal::UObject* game_instance,
+                         const std::string& requested_id,
+                         RC::Unreal::FStructProperty* destination, void* destination_value)
+{
+    if (!IsObjectValid(game_instance) || !destination || !destination_value)
+        return false;
+    auto levels_base = game_instance->GetPropertyByNameInChain(STR("gameLevels"));
+    if (!levels_base || !levels_base->IsA<RC::Unreal::FArrayProperty>())
+        return false;
+    auto levels_property = static_cast<RC::Unreal::FArrayProperty*>(levels_base);
+    if (!levels_property->GetInner() ||
+        !levels_property->GetInner()->IsA<RC::Unreal::FStructProperty>())
+        return false;
+    auto element_property = static_cast<RC::Unreal::FStructProperty*>(levels_property->GetInner());
+    auto array_value = levels_property->ContainerPtrToValuePtr<void>(game_instance);
+    if (!element_property || !array_value)
+        return false;
+    RC::Unreal::FScriptArrayHelper levels(levels_property, array_value);
+    if (levels.Num() < 0 || levels.Num() > 1024)
+        return false;
+    for (int32_t index = 0; index < levels.Num(); ++index)
+    {
+        auto value = levels.GetRawPtr(index);
+        if (LevelIdMatches(element_property, value, requested_id))
+        {
+            destination->CopyCompleteValue(destination_value, value);
+            return true;
+        }
+    }
+    return false;
 }
 
 RC::Unreal::UObject *GetCurrentGameMode(RC::Unreal::UObject *world)
@@ -810,10 +897,12 @@ EntityManager::~EntityManager()
         RC::Unreal::Hook::UnregisterCallback(m_process_internal_hook_id);
     if (m_process_local_script_hook_id != RC::Unreal::Hook::ERROR_ID)
         RC::Unreal::Hook::UnregisterCallback(m_process_local_script_hook_id);
+    m_active_network = nullptr;
 }
 
 auto EntityManager::on_local_restart() -> void
 {
+    m_discard_local_correction = true;
     disable_remote_contacts();
     m_local_collision.restore_local();
     m_practice_run_tainted = false;
@@ -828,6 +917,243 @@ auto EntityManager::on_local_restart() -> void
         m_deleter_disabled = false;
         RC::Output::send<RC::LogLevel::Normal>(STR("[RunwayMP-Entity] Deleter re-enabled at native restart.\n"));
     }
+}
+
+auto EntityManager::set_local_input(RC::Unreal::UObject* car, RC::Unreal::UObject* controller, bool enabled) -> void
+{
+    if (!IsObjectValid(car) || !IsObjectValid(controller)) return;
+    auto function = car->GetFunctionByNameInChain(enabled ? STR("EnableInput") : STR("DisableInput"));
+    // APlayerController* is the sole reflected argument on this native actor
+    // call. Verify the runtime parameter size rather than trusting SDK layout.
+    if (!function || function->GetParmsSize() != sizeof(void*)) return;
+    struct Params { RC::Unreal::UObject* PlayerController{}; } params{controller};
+    car->ProcessEvent(function, &params);
+}
+
+auto EntityManager::apply_managed_spawn(NetworkManager& net_mgr, RC::Unreal::UObject* world,
+                                        RC::Unreal::UObject* car, RC::Unreal::UObject* controller) -> void
+{
+    RunwayProtocol::SpawnGrantPacket grant{};
+    if (net_mgr.take_spawn_grant(grant)) { m_pending_managed_spawn = grant; m_has_pending_managed_spawn = true; }
+    if (!m_has_pending_managed_spawn) return;
+    grant = m_pending_managed_spawn;
+    const auto& approved = net_mgr.approved_map();
+    if (grant.map_epoch != m_current_map_epoch || grant.round_id != net_mgr.round_id() ||
+        grant.spawn_generation != net_mgr.spawn_generation()) {
+        // This was issued for an old map/round/generation. Retaining it would
+        // allow a delayed reliable packet to reset the current local car.
+        m_has_pending_managed_spawn = false;
+        return;
+    }
+    if (!IsObjectValid(world) || !IsObjectValid(car) || !approved.content_verified ||
+        !approved.start_anchor_verified || !m_native_start_anchor_verified ||
+        approved.id != net_mgr.get_session_map()) {
+        RC::Output::send<RC::LogLevel::Error>(STR("[RunwayMP-Entity] Discarded spawn grant without verified local map content.\n"));
+        return;
+    }
+    // Rebuild the native car only after the server has granted a generation.
+    // The hook permits this one call without reporting another retry/death.
+    if (m_reset_round != grant.round_id ||
+        m_reset_spawn_generation != grant.spawn_generation) {
+        auto mode = m_game_mode.Get(); auto reset = IsObjectValid(mode) ? mode->GetFunctionByNameInChain(STR("LevelReset")) : nullptr;
+        if (!reset || reset->GetParmsSize() != 0) return;
+        m_allow_managed_reset = true;
+        mode->ProcessEvent(reset, nullptr);
+        m_allow_managed_reset = false;
+        m_reset_round = grant.round_id;
+        m_reset_spawn_generation = grant.spawn_generation;
+        return;
+    }
+    const auto origin = GetWorldOrigin(world);
+    auto actor = static_cast<RC::Unreal::AActor*>(car);
+    RC::Unreal::FHitResult hit{};
+    const RC::Unreal::FVector location{static_cast<double>(grant.origin_x) + grant.pos_x - origin.X,
+                                        static_cast<double>(grant.origin_y) + grant.pos_y - origin.Y,
+                                        static_cast<double>(grant.origin_z) + grant.pos_z - origin.Z};
+    disable_remote_contacts();
+    RC::Unreal::FRotator rotation{grant.pitch, grant.yaw, grant.roll};
+    if (!actor->K2_SetActorLocationAndRotation(location, rotation, false, hit, true)) return;
+    // UE4.26 exposes this exact 16-byte signature on primitive components.
+    // Do not issue a guessed velocity call on another build.
+    if (auto root = GetObjectProperty(car, STR("RootComponent"))) {
+        const auto clear_velocity = [root](const RC::StringType& name) {
+            if (auto function = root->GetFunctionByNameInChain(name.c_str());
+                function && function->GetParmsSize() == 16) {
+            struct VelocityParams { float X{}, Y{}, Z{}; bool AddToCurrent{}; uint8_t Padding[3]{}; } velocity{};
+                root->ProcessEvent(function, &velocity);
+            }
+        };
+        // UE4.26 exposes these exact primitive-component signatures. Both
+        // values must be cleared because LevelReset alone can retain angular
+        // spin across a same-map respawn on some car states.
+        clear_velocity(STR("SetAllPhysicsLinearVelocity"));
+        clear_velocity(STR("SetAllPhysicsAngularVelocityInDegrees"));
+    }
+    m_authorized_round = grant.round_id;
+    m_authorized_spawn_generation = grant.spawn_generation;
+    set_local_input(car, controller, net_mgr.start_allowed());
+    m_managed_input_held = !net_mgr.start_allowed();
+    m_discard_local_correction = true;
+    disable_remote_contacts();
+    m_local_collision.restore_local();
+    m_has_pending_managed_spawn = false;
+}
+
+auto EntityManager::request_managed_travel(NetworkManager& net_mgr,
+                                           RC::Unreal::UObject* current_world) -> bool
+{
+    if (!net_mgr.is_managed_match() || !net_mgr.has_session() ||
+        net_mgr.get_session_map().empty())
+        return false;
+    const auto& approved = net_mgr.approved_map();
+    const auto& target = net_mgr.get_session_map();
+    // Download hash verification alone does not prove Neodash can load a
+    // custom-map cache entry. Keep that path closed until its native loader
+    // contract is independently verified.
+    if (!approved.content_verified || approved.custom_content || approved.id != target)
+        return false;
+
+    const auto now = Clock::now();
+    if (m_managed_travel_target == target && now < m_next_managed_travel_attempt)
+        return true;
+    m_managed_travel_target = target;
+    m_next_managed_travel_attempt = now + std::chrono::milliseconds(750);
+
+    // A level already running can use the game's canonical path directly.
+    // Parameters are constructed and copied through reflection because the
+    // FlevelID layout differs between the available generated SDK dumps.
+    auto game_mode = GetCurrentGameMode(current_world);
+    if (IsObjectValid(game_mode) &&
+        game_mode->GetClassPrivate()->GetName() == STR("GameModeSinglePlayer_C"))
+    {
+        auto load = game_mode->GetFunctionByNameInChain(STR("loadNextLevel"));
+        auto optional_base = load ? load->GetPropertyByNameInChain(STR("optionalLevelId")) : nullptr;
+        auto custom_base = load ? load->GetPropertyByNameInChain(STR("useCustom")) : nullptr;
+        auto optional_level = optional_base && optional_base->IsA<RC::Unreal::FStructProperty>()
+            ? static_cast<RC::Unreal::FStructProperty*>(optional_base) : nullptr;
+        auto use_custom = custom_base && custom_base->IsA<RC::Unreal::FBoolProperty>()
+            ? static_cast<RC::Unreal::FBoolProperty*>(custom_base) : nullptr;
+        ReflectedParameters parameters(load);
+        auto data = parameters.data();
+        if (load && optional_level && use_custom && data)
+        {
+            auto optional_value = optional_level->ContainerPtrToValuePtr<void>(data);
+            auto custom_value = use_custom->ContainerPtrToValuePtr<void>(data);
+            if (optional_value && custom_value &&
+                CopyApprovedLevelId(m_game_instance.Get(), target, optional_level, optional_value))
+            {
+                use_custom->SetPropertyValue(custom_value, false);
+                game_mode->ProcessEvent(load, data);
+                RC::Output::send(STR("[RunwayMP-Entity] Loading server-selected campaign map.\n"));
+                return true;
+            }
+        }
+    }
+
+    // From the main menu, enter the native browser and use its card's own
+    // initialized Level value.  We never manufacture a level ID or invoke an
+    // arbitrary map loader; a missing native card leaves the client waiting.
+    auto card = RC::Unreal::UObjectGlobals::FindFirstOf(STR("levelBrowserCard_C"));
+    if (IsObjectValid(card) && card->GetWorld() == current_world)
+    {
+        auto level_base = card->GetPropertyByNameInChain(STR("Level"));
+        auto level = level_base && level_base->IsA<RC::Unreal::FStructProperty>()
+            ? static_cast<RC::Unreal::FStructProperty*>(level_base) : nullptr;
+        auto level_value = level ? level->ContainerPtrToValuePtr<void>(card) : nullptr;
+        auto start = card->GetFunctionByNameInChain(STR("startLevel"));
+        if (level && level_value && LevelIdMatches(level, level_value, target) &&
+            start && start->GetPropertiesSize() == 0)
+        {
+            card->ProcessEvent(start, nullptr);
+            RC::Output::send(STR("[RunwayMP-Entity] Loading server-selected browser map.\n"));
+            return true;
+        }
+    }
+    auto menu = RC::Unreal::UObjectGlobals::FindFirstOf(STR("mainMenuWidget_C"));
+    auto browse = IsObjectValid(menu) && menu->GetWorld() == current_world
+        ? menu->GetFunctionByNameInChain(STR("enterLevelBrowser")) : nullptr;
+    if (browse && browse->GetPropertiesSize() == 0)
+    {
+        menu->ProcessEvent(browse, nullptr);
+        RC::Output::send(STR("[RunwayMP-Entity] Opening native level browser for server-selected map.\n"));
+        return true;
+    }
+    return false;
+}
+
+auto EntityManager::verify_native_start_anchor(NetworkManager& net_mgr,
+                                                RC::Unreal::UObject* current_world) -> bool
+{
+    if (!net_mgr.is_managed_match() || !IsObjectValid(current_world) ||
+        !net_mgr.approved_map().content_verified ||
+        net_mgr.approved_map().custom_content ||
+        !net_mgr.approved_map().expected_start_present ||
+        net_mgr.approved_map().id != net_mgr.get_session_map())
+        return false;
+    const auto now = Clock::now();
+    if (m_native_start_anchor_verified)
+        return true;
+    if (now < m_next_start_anchor_check)
+        return false;
+    m_next_start_anchor_check = now + DiscoveryInterval;
+
+    auto start_line = RC::Unreal::UObjectGlobals::FindFirstOf(STR("startLine_C"));
+    if (!IsObjectValid(start_line) || start_line->GetWorld() != current_world)
+        return false;
+    auto calculate = start_line->GetFunctionByNameInChain(STR("calculateSpawnLocation"));
+    if (!calculate || calculate->GetPropertiesSize() != 24)
+        return false;
+    struct NativeVector { float x{}, y{}, z{}; } location, rotation;
+    // The function's two OutParms are backed by its reflected parameter
+    // storage. Use that storage rather than a guessed SDK FVector ABI.
+    ReflectedParameters parameters(calculate);
+    auto data = parameters.data();
+    auto location_base = calculate->GetPropertyByNameInChain(STR("spawnLocation"));
+    auto rotation_base = calculate->GetPropertyByNameInChain(STR("spawnRotation"));
+    auto location_property = location_base && location_base->IsA<RC::Unreal::FStructProperty>()
+        ? static_cast<RC::Unreal::FStructProperty*>(location_base) : nullptr;
+    auto rotation_property = rotation_base && rotation_base->IsA<RC::Unreal::FStructProperty>()
+        ? static_cast<RC::Unreal::FStructProperty*>(rotation_base) : nullptr;
+    if (!data || !location_property || !rotation_property ||
+        location_property->GetElementSize() != sizeof(location) ||
+        rotation_property->GetElementSize() != sizeof(rotation))
+        return false;
+    // ProcessEvent must receive the initialized buffer, then its out values
+    // can be inspected. Calling with nullptr would discard the anchor.
+    start_line->ProcessEvent(calculate, data);
+    auto location_value = location_property->ContainerPtrToValuePtr<void>(data);
+    auto rotation_value = rotation_property->ContainerPtrToValuePtr<void>(data);
+    if (!location_value || !rotation_value)
+        return false;
+    std::memcpy(&location, location_value, sizeof(location));
+    std::memcpy(&rotation, rotation_value, sizeof(rotation));
+    if (!std::isfinite(location.x) || !std::isfinite(location.y) || !std::isfinite(location.z) ||
+        !std::isfinite(rotation.x) || !std::isfinite(rotation.y) || !std::isfinite(rotation.z))
+        return false;
+    const auto& approved = net_mgr.approved_map();
+    if (!std::isfinite(approved.expected_start_x) || !std::isfinite(approved.expected_start_y) ||
+        !std::isfinite(approved.expected_start_z) || !std::isfinite(approved.expected_pitch) ||
+        !std::isfinite(approved.expected_yaw) || !std::isfinite(approved.expected_roll))
+        return false;
+    const auto origin = GetWorldOrigin(current_world);
+    const auto position_error = std::sqrt(
+        std::pow(location.x + origin.X - approved.expected_start_x, 2.0f) +
+        std::pow(location.y + origin.Y - approved.expected_start_y, 2.0f) +
+        std::pow(location.z + origin.Z - approved.expected_start_z, 2.0f));
+    const auto angle_error = [](float actual, float expected) {
+        return std::abs(std::remainder(actual - expected, 360.0f));
+    };
+    // This compares the immutable catalog's absolute start anchor against
+    // the local rebased world. A small tolerance covers native car placement;
+    // it does not authorize a different track with a similarly named level.
+    if (!std::isfinite(position_error) || position_error > 500.0f ||
+        angle_error(rotation.x, approved.expected_pitch) > 15.0f ||
+        angle_error(rotation.y, approved.expected_yaw) > 15.0f ||
+        angle_error(rotation.z, approved.expected_roll) > 15.0f)
+        return false;
+    m_native_start_anchor_verified = true;
+    net_mgr.set_native_start_anchor_verified(true);
+    return true;
 }
 
 bool EntityManager::override_level_motion(RC::Unreal::UObject* actor, const RC::StringType& function_name)
@@ -875,14 +1201,35 @@ auto EntityManager::ensure_integrity_hooks() -> void
                         callback_data.PreventOriginalFunctionCall();
                         return;
                     }
+                    if (EqualsIgnoreCase(function_name, L"InpActEvt_pause_K2Node_InputActionEvent_1") &&
+                        IsObjectValid(context) &&
+                        EqualsIgnoreCase(context->GetClassPrivate()->GetName(), L"PC_MainMenu_C") &&
+                        m_active_network && m_active_network->is_managed_match() &&
+                        m_active_network->start_allowed())
+                    {
+                        m_request_race_menu = true;
+                        callback_data.PreventOriginalFunctionCall();
+                        return;
+                    }
                     if (EqualsIgnoreCase(function_name, L"LevelReset") &&
                         IsObjectValid(context) &&
                         EqualsIgnoreCase(context->GetClassPrivate()->GetName(),
                                          L"GameModeSinglePlayer_C"))
                     {
+                        if (m_active_network && m_active_network->is_managed_match()) {
+                            if (!m_allow_managed_reset) { if (m_active_network->is_one_life_match()) m_active_network->report_death(); else m_active_network->request_retry(); callback_data.PreventOriginalFunctionCall(); return; }
+                        }
                         on_local_restart();
                         RC::Output::send<RC::LogLevel::Error>(
                             STR("[RunwayMP-Entity] Restart observed (ProcessInternal).\n"));
+                        return;
+                    }
+                    if (EqualsIgnoreCase(function_name, L"playerMapFinish") &&
+                        IsObjectValid(context) && EqualsIgnoreCase(context->GetClassPrivate()->GetName(), L"GameModeSinglePlayer_C") &&
+                        m_active_network && m_active_network->is_managed_match())
+                    {
+                        m_active_network->report_finish();
+                        callback_data.PreventOriginalFunctionCall();
                         return;
                     }
                     if (m_practice_run_tainted &&
@@ -915,14 +1262,35 @@ auto EntityManager::ensure_integrity_hooks() -> void
                         callback_data.PreventOriginalFunctionCall();
                         return;
                     }
+                    if (EqualsIgnoreCase(function_name, L"InpActEvt_pause_K2Node_InputActionEvent_1") &&
+                        IsObjectValid(context) &&
+                        EqualsIgnoreCase(context->GetClassPrivate()->GetName(), L"PC_MainMenu_C") &&
+                        m_active_network && m_active_network->is_managed_match() &&
+                        m_active_network->start_allowed())
+                    {
+                        m_request_race_menu = true;
+                        callback_data.PreventOriginalFunctionCall();
+                        return;
+                    }
                     if (EqualsIgnoreCase(function_name, L"LevelReset") &&
                         IsObjectValid(context) &&
                         EqualsIgnoreCase(context->GetClassPrivate()->GetName(),
                                          L"GameModeSinglePlayer_C"))
                     {
+                        if (m_active_network && m_active_network->is_managed_match()) {
+                            if (!m_allow_managed_reset) { if (m_active_network->is_one_life_match()) m_active_network->report_death(); else m_active_network->request_retry(); callback_data.PreventOriginalFunctionCall(); return; }
+                        }
                         on_local_restart();
                         RC::Output::send<RC::LogLevel::Error>(
                             STR("[RunwayMP-Entity] Restart observed (script VM).\n"));
+                        return;
+                    }
+                    if (EqualsIgnoreCase(function_name, L"playerMapFinish") &&
+                        IsObjectValid(context) && EqualsIgnoreCase(context->GetClassPrivate()->GetName(), L"GameModeSinglePlayer_C") &&
+                        m_active_network && m_active_network->is_managed_match())
+                    {
+                        m_active_network->report_finish();
+                        callback_data.PreventOriginalFunctionCall();
                         return;
                     }
                     if (m_practice_run_tainted &&
@@ -1404,6 +1772,13 @@ auto EntityManager::update_remote_hud(NetworkManager& net_mgr) -> void
 
 auto EntityManager::update(NetworkManager &net_mgr) -> void
 {
+    static thread_local bool b_in_update = false;
+    if (b_in_update) return;
+    b_in_update = true;
+    struct UpdateScope {
+        bool& value;
+        ~UpdateScope() { value = false; }
+    } update_scope{b_in_update};
     struct ContactUpdateGuard {
         EntityManager& manager;
         bool complete{};
@@ -1414,6 +1789,7 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
             }
         }
     } contact_guard{*this};
+    m_active_network = &net_mgr;
     m_game_thread_id = GetCurrentThreadId();
     m_shared_level_seconds = -1.0;
     // A frame can drain many queued packets after a stall. Timestamp the batch
@@ -1451,6 +1827,10 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
     // Drain on every tick, including loading/pause paths. Old impacts must not
     // accumulate and fire when the player returns to a live car.
     const auto incoming_bumps = net_mgr.take_car_bumps();
+    RunwayProtocol::PlayerPacket correction{};
+    bool has_correction = net_mgr.take_local_correction(correction);
+    if (m_discard_local_correction) has_correction = false;
+    m_discard_local_correction = false;
 
     if (!net_mgr.is_connected())
     {
@@ -1465,6 +1845,12 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         m_gameplay_ready = false;
         m_sync_active = false;
         m_current_map_epoch = 0;
+        m_authorized_round = m_authorized_spawn_generation = 0;
+        m_reset_round = m_reset_spawn_generation = 0;
+        m_native_start_anchor_verified = false;
+        net_mgr.set_native_start_anchor_verified(false);
+        net_mgr.set_native_finish_hook_supported(false);
+        m_managed_input_held = false;
         m_last_announced_map.clear();
         update_status(STR("Disconnected"));
         return;
@@ -1519,6 +1905,7 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
     }
     if (m_current_world.Get() && current_world != m_current_world.Get())
     {
+        has_correction = false;
         // A streaming transition can expose the new world before the level-id
         // struct updates.  Release the old world state before touching either.
         restore_server_rules(false);
@@ -1542,20 +1929,24 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         // Keep the persistent menu ID only as a local cache.  It must never
         // become a new server map announcement.
         m_active_level_name = GetCurrentLevelName(m_game_instance);
-        if (net_mgr.is_host() && !m_last_announced_map.empty())
+        if (!net_mgr.is_managed_match() && net_mgr.is_host() && !m_last_announced_map.empty())
         {
             net_mgr.select_map({});
         }
         m_last_announced_map.clear();
-        m_host_map_choice_allowed = net_mgr.is_host();
+        m_host_map_choice_allowed = !net_mgr.is_managed_match() && net_mgr.is_host();
         restore_server_rules(false);
         clear_remote_players();
         m_gameplay_ready = false;
         m_sync_active = false;
         m_current_map_epoch = 0;
+        m_native_start_anchor_verified = false;
         m_ghost_car_class.Reset();
         m_ghost_class_resolve_attempted = false;
-        update_status(STR("Waiting for level"));
+        if (net_mgr.is_managed_match() && request_managed_travel(net_mgr, current_world))
+            update_status(STR("Loading server-selected level"));
+        else
+            update_status(STR("Waiting for level"));
         return;
     }
 
@@ -1572,7 +1963,7 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
     const auto level_name = GetCurrentLevelName(m_game_instance);
     if (level_name.empty())
     {
-        if (net_mgr.is_host() && !m_last_announced_map.empty())
+        if (!net_mgr.is_managed_match() && net_mgr.is_host() && !m_last_announced_map.empty())
         {
             net_mgr.select_map({});
             m_last_announced_map.clear();
@@ -1585,6 +1976,7 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         m_game_mode.Reset();
         m_current_world = current_world;
         m_current_map_epoch = 0;
+        m_native_start_anchor_verified = false;
         m_sync_active = false;
         m_ghost_car_class.Reset();
         m_ghost_class_resolve_attempted = false;
@@ -1593,7 +1985,7 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
     }
     if (level_name != m_active_level_name)
     {
-        if (net_mgr.is_host() && !became_host)
+        if (!net_mgr.is_managed_match() && net_mgr.is_host() && !became_host)
             m_host_map_choice_allowed = true;
         restore_server_rules(false);
         clear_remote_players();
@@ -1605,6 +1997,7 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         m_game_mode.Reset();
         m_current_world = current_world;
         m_current_map_epoch = 0;
+        m_native_start_anchor_verified = false;
         m_sync_active = false;
         m_ghost_car_class.Reset();
         m_ghost_class_resolve_attempted = false;
@@ -1629,7 +2022,7 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         return;
     }
     const std::string local_level_id{level_name.begin(), level_name.end()};
-    if (net_mgr.is_host() && local_level_id != m_last_announced_map &&
+    if (!net_mgr.is_managed_match() && net_mgr.is_host() && local_level_id != m_last_announced_map &&
         (m_host_map_choice_allowed || net_mgr.get_session_map().empty() ||
          local_level_id == net_mgr.get_session_map()))
     {
@@ -1645,6 +2038,11 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         restore_server_rules();
         clear_remote_players();
         m_current_map_epoch = session_epoch;
+        m_authorized_round = m_authorized_spawn_generation = 0;
+        m_reset_round = m_reset_spawn_generation = 0;
+        m_native_start_anchor_verified = false;
+        net_mgr.set_native_start_anchor_verified(false);
+        net_mgr.set_native_finish_hook_supported(false);
         m_sync_active = false;
         m_ghost_car_class.Reset();
         m_ghost_class_resolve_attempted = false;
@@ -1667,14 +2065,20 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         clear_remote_players();
         m_sync_active = false;
         m_gameplay_ready = false;
+        if (net_mgr.is_managed_match() && request_managed_travel(net_mgr, current_world))
+        {
+            update_status(STR("Loading server-selected level"));
+            return;
+        }
         RC::StringType status = STR("Server requires ");
         status += ToEngineString(session_map);
-        status += STR("; select it in native menu");
+        status += net_mgr.is_managed_match() ? STR("; waiting for verified native travel") : STR("; select it in native menu");
         update_status(status);
         return;
     }
     if (current_world != m_current_world.Get())
     {
+        has_correction = false;
         restore_server_rules(false);
         clear_remote_players();
         m_current_world = current_world;
@@ -1686,7 +2090,11 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
     m_sync_active = true;
     m_shared_level_seconds = net_mgr.level_time_seconds();
     m_shared_level_sample = Clock::now();
-    if (m_shared_level_seconds >= 0) ensure_integrity_hooks();
+    if (net_mgr.is_managed_match() || m_shared_level_seconds >= 0) ensure_integrity_hooks();
+    if (net_mgr.is_managed_match())
+        net_mgr.set_native_finish_hook_supported(
+            m_process_internal_hook_id != RC::Unreal::Hook::ERROR_ID &&
+            m_process_local_script_hook_id != RC::Unreal::Hook::ERROR_ID);
     apply_server_rules(net_mgr, current_world);
 
     RC::Unreal::UObject *local_car_obj = GetObjectProperty(pc, STR("carRef"));
@@ -1718,7 +2126,45 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
     }
     const auto now = Clock::now();
 
+    if (net_mgr.is_managed_match()) {
+        // The menu may record ready intent with the master, but ENet readiness
+        // is withheld until this exact map has verified content and a trusted
+        // native start anchor. No map name alone authorizes a match start.
+        verify_native_start_anchor(net_mgr, current_world);
+        net_mgr.report_native_ready();
+        // Native finish submission is never a multiplayer result authority.
+        m_practice_run_tainted = true;
+        apply_managed_spawn(net_mgr, current_world, local_car_obj, pc);
+        const bool may_drive = net_mgr.start_allowed() &&
+            m_authorized_round == net_mgr.round_id() &&
+            m_authorized_spawn_generation == net_mgr.spawn_generation();
+        if (may_drive == m_managed_input_held) {
+            set_local_input(local_car_obj, pc, may_drive);
+            m_managed_input_held = !may_drive;
+        }
+    }
+
     const WorldOrigin local_origin = GetWorldOrigin(current_world);
+    auto car_actor = static_cast<RC::Unreal::AActor *>(local_car_obj);
+    if (has_correction &&
+        correction.map_epoch == m_current_map_epoch)
+    {
+        // Teleporting the local chassis invalidates existing remote contacts.
+        disable_remote_contacts();
+        m_local_collision.restore_local();
+        m_bump_needs_rearm = true;
+        m_bump_allowance = 300.0f;
+        RC::Unreal::FVector correction_location{
+            static_cast<double>(correction.origin_x) + correction.pos_x - local_origin.X,
+            static_cast<double>(correction.origin_y) + correction.pos_y - local_origin.Y,
+            static_cast<double>(correction.origin_z) + correction.pos_z - local_origin.Z};
+        RC::Unreal::FRotator correction_rotation{
+            correction.pitch, correction.yaw, correction.roll};
+        RC::Unreal::FHitResult hit{};
+        if (car_actor->K2_SetActorLocationAndRotation(
+                correction_location, correction_rotation, false, hit, true))
+            RC::Output::send(STR("[RunwayMP] Server rejected movement; corrected local car to the last accepted pose.\n"));
+    }
     const float visual_delta = m_last_visual_update == Clock::time_point{} ? 0.016f :
         std::clamp(std::chrono::duration<float>(now - m_last_visual_update).count(), 0.0f, 0.1f);
     m_last_visual_update = now;
@@ -1770,13 +2216,15 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         const auto appearance = VehicleVisuals::capture_appearance(manager);
         if (!appearance.empty()) net_mgr.set_appearance(appearance);
     }
-    auto car_actor = static_cast<RC::Unreal::AActor *>(local_car_obj);
     auto contact_location = car_actor->K2_GetActorLocation();
     const std::array<double, 3> contact_position{
         contact_location.GetX() + local_origin.X, contact_location.GetY() + local_origin.Y,
         contact_location.GetZ() + local_origin.Z};
-    if (m_last_send_time == Clock::time_point{} ||
-        now - m_last_send_time >= SendInterval)
+    if ((!net_mgr.is_managed_match() || (net_mgr.start_allowed() &&
+         m_authorized_round == net_mgr.round_id() &&
+         m_authorized_spawn_generation == net_mgr.spawn_generation())) &&
+        (m_last_send_time == Clock::time_point{} ||
+        now - m_last_send_time >= SendInterval))
     {
         auto location = car_actor->K2_GetActorLocation();
         auto rotation = car_actor->K2_GetActorRotation();

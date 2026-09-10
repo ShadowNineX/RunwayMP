@@ -1,0 +1,49 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace RunwayMP {
+
+// Borrows Neodash's already-initialized Steam API.  It deliberately never
+// initializes, shuts down, or pumps Steam callbacks: the game owns all three.
+class SteamIdentity {
+public:
+    enum class State : uint8_t { Idle, Pending, Ready, Failed, Cancelled };
+
+    SteamIdentity();
+    ~SteamIdentity();
+    SteamIdentity(const SteamIdentity&) = delete;
+    SteamIdentity& operator=(const SteamIdentity&) = delete;
+
+    // All calls must stay on the game thread that calls begin(). Steam invokes
+    // this callback through Neodash's game-thread callback pump; off-thread
+    // callers fail closed rather than racing its Steam callback state.
+    bool begin();
+    State poll() const noexcept;
+    std::string steam_id() const;
+    std::string ticket_hex() const;
+    std::string error() const;
+    void cancel();
+
+private:
+    struct Callback;
+    void on_ticket_response(uint32_t handle, int result);
+    bool resolve_api();
+    bool on_owner_thread() const noexcept;
+    void release_steam_resources();
+    void clear_ticket();
+
+    Callback* m_callback{};
+    void* m_steam_user{};
+    uint32_t m_ticket_handle{};
+    bool m_callback_registered{};
+    std::vector<uint8_t> m_ticket;
+    std::string m_steam_id;
+    std::string m_error;
+    State m_state{State::Idle};
+    uint32_t m_owner_thread{};
+};
+
+} // namespace RunwayMP

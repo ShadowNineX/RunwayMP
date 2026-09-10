@@ -77,6 +77,7 @@ void NetworkManager::fail_connection(const char *message)
     m_player_names.clear();
     m_player_appearances.clear();
     m_appearance_sent = false;
+    m_has_local_correction = false;
     m_last_car_bump_event_sequence = 0;
     m_has_car_bump_sequence = false;
     m_car_bumps.clear();
@@ -84,6 +85,7 @@ void NetworkManager::fail_connection(const char *message)
     m_has_level_clock_sequence = false;
     m_level_clock_elapsed_ms = m_level_clock_received_ms = 0;
     m_last_error = message ? message : "Connection failed";
+    m_managed_match=false; m_admission_token.clear(); m_ready_intent=false; m_native_ready_sent=false; m_has_spawn_grant=false; m_approved_map={}; m_match_phase=m_match_mode=0; m_round_id=m_spawn_generation=0; m_race_start_ms=0; m_clock_received_ms=0; m_clock_uncertainty_ms=UINT32_MAX;
     printf("[RunwayMP] %s\n", m_last_error.c_str());
 }
 
@@ -102,7 +104,7 @@ bool NetworkManager::send_reliable(const void* data, size_t size, const char* fa
     return true;
 }
 
-bool NetworkManager::initialize(const std::string &ip, uint16_t port, const std::string& display_name)
+bool NetworkManager::initialize(const std::string &ip, uint16_t port, const std::string& display_name, const std::string& admission_token)
 {
     shutdown();
     m_server_ip = ip;
@@ -110,6 +112,7 @@ bool NetworkManager::initialize(const std::string &ip, uint16_t port, const std:
     m_last_error.clear();
     m_next_sequence = 0;
     m_appearance_sent = false;
+    m_has_local_correction = false;
     m_last_car_bump_event_sequence = 0;
     m_has_car_bump_sequence = false;
     m_car_bumps.clear();
@@ -117,6 +120,11 @@ bool NetworkManager::initialize(const std::string &ip, uint16_t port, const std:
     m_has_level_clock_sequence = false;
     m_level_clock_elapsed_ms = m_level_clock_received_ms = 0;
     m_display_name = display_name;
+    m_admission_token = admission_token;
+    m_managed_match = !m_admission_token.empty();
+    m_ready_intent = false;
+    m_match_phase = 0; m_round_id = m_spawn_generation = 0; m_match_deadline_ms = 0; m_has_spawn_grant = false;
+    m_race_start_ms=0; m_clock_received_ms=0; m_clock_uncertainty_ms=UINT32_MAX; m_next_clock_ping_ms=0; m_last_clock_ping_ms=0;
     if (!RunwayMP::valid_player_name(display_name, true)) {
         fail_connection("Player name must be valid UTF-8, at most 32 bytes, without control characters.");
         return false;
@@ -202,7 +210,9 @@ void NetworkManager::shutdown()
     m_player_names.clear();
     m_player_appearances.clear();
     m_appearance_sent = false;
+    m_has_local_correction = false;
     m_state = State::Disconnected;
+    m_managed_match=false; m_admission_token.clear(); m_ready_intent=false; m_native_ready_sent=false; m_has_spawn_grant=false; m_approved_map={}; m_match_phase=m_match_mode=0; m_round_id=m_spawn_generation=0; m_race_start_ms=0; m_clock_received_ms=0; m_clock_uncertainty_ms=UINT32_MAX;
     m_last_error.clear();
 }
 
@@ -223,6 +233,11 @@ void NetworkManager::update(
         {
         case ENET_EVENT_TYPE_CONNECT:
             printf("[RunwayMP] ENet transport connected; awaiting server identity.\n");
+            if (m_managed_match) {
+                if (m_admission_token.size() > sizeof(RunwayProtocol::AuthenticatePacket::token)) { fail_connection("Admission token is invalid."); return; }
+                RunwayProtocol::AuthenticatePacket auth{}; auth.token_len = static_cast<uint16_t>(m_admission_token.size()); std::memcpy(auth.token, m_admission_token.data(), m_admission_token.size());
+                send_reliable(&auth, sizeof(auth), "Could not authenticate with match server.");
+            }
             break;
 
         case ENET_EVENT_TYPE_RECEIVE:
@@ -372,12 +387,35 @@ void NetworkManager::update(
                                 m_car_bumps.clear();
                             }
                             if (map_changed) {
+                                m_ready_intent = false;
+                                m_native_ready_sent = false;
+                                m_has_local_correction = false;
                                 m_level_clock_epoch = m_level_clock_sequence = 0;
                                 m_has_level_clock_sequence = false;
                                 m_level_clock_elapsed_ms = m_level_clock_received_ms = 0;
                             }
                         }
                     }
+                }
+                else if (m_state == State::Connected && event.channelID == 1 && header.type == RunwayProtocol::PacketType::MatchState &&
+                         RunwayProtocol::has_valid_header(data, size, RunwayProtocol::PacketType::MatchState, sizeof(RunwayProtocol::MatchStatePacket))) {
+                    RunwayProtocol::MatchStatePacket packet{}; std::memcpy(&packet, data, sizeof(packet));
+                    if (m_managed_match && packet.phase <= 6 && packet.mode <= 1 && packet.map_id_len <= sizeof(packet.map_id) && packet.deadline_ms <= INT64_MAX && packet.race_start_ms <= INT64_MAX && packet.round_id >= m_round_id) {
+                        m_match_phase=packet.phase; m_match_mode=packet.mode; m_round_id=packet.round_id; m_match_deadline_ms=packet.deadline_ms;
+                        m_race_start_ms=packet.race_start_ms;
+                    }
+                }
+                else if (m_state == State::Connected && event.channelID == 1 && header.type == RunwayProtocol::PacketType::TimePong &&
+                         RunwayProtocol::has_valid_header(data,size,RunwayProtocol::PacketType::TimePong,sizeof(RunwayProtocol::TimeSyncPacket))) {
+                    RunwayProtocol::TimeSyncPacket packet{}; std::memcpy(&packet,data,sizeof(packet)); const uint64_t now=GetTickCount64();
+                    if (m_managed_match && packet.server_ms != 0 && packet.server_ms <= INT64_MAX && packet.client_ms == m_last_clock_ping_ms && packet.client_ms <= now && now-packet.client_ms <= 5000) {
+                        const uint64_t rtt=now-packet.client_ms; m_server_clock_offset_ms=static_cast<int64_t>(packet.server_ms)-static_cast<int64_t>(packet.client_ms+rtt/2); m_clock_uncertainty_ms=static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX,rtt/2+50));m_clock_received_ms=now;
+                    }
+                }
+                else if (m_state == State::Connected && event.channelID == 1 && header.type == RunwayProtocol::PacketType::SpawnGrant &&
+                         RunwayProtocol::has_valid_header(data, size, RunwayProtocol::PacketType::SpawnGrant, sizeof(RunwayProtocol::SpawnGrantPacket))) {
+                    RunwayProtocol::SpawnGrantPacket packet{}; std::memcpy(&packet,data,sizeof(packet));
+                    if (m_managed_match && packet.player_id == m_local_player_id && packet.round_id == m_round_id && packet.spawn_generation > m_spawn_generation) { m_spawn_generation=packet.spawn_generation; m_spawn_grant=packet; m_has_spawn_grant=true; }
                 }
                 else if (m_state == State::Connected && event.channelID == 0 && header.type == RunwayProtocol::PacketType::ServerTransform &&
                          RunwayProtocol::has_valid_header(
@@ -387,16 +425,26 @@ void NetworkManager::update(
                     PlayerPacket packet{};
                     std::memcpy(&packet, data, sizeof(packet));
                     if (m_has_session && !m_session_map.empty() && packet.map_epoch == m_session_epoch &&
-                        packet.player_id != 0 && m_roster.contains(packet.player_id) &&
+                        packet.player_id != 0 && (packet.player_id == m_local_player_id || m_roster.contains(packet.player_id)) &&
                         RunwayMP::valid_transform(packet.origin_x, packet.origin_y, packet.origin_z,
                                                    packet.pos_x, packet.pos_y, packet.pos_z,
                                                    packet.pitch, packet.yaw, packet.roll) &&
                         RunwayMP::valid_vehicle_animation(packet.animation) &&
                         std::isfinite(packet.progress) &&
                         (packet.progress == -1.0f || (packet.progress >= 0.0f && packet.progress <= 1.0f)) &&
-                        packet.player_id != m_local_player_id && on_remote_packet)
+                        (packet.player_id == m_local_player_id || on_remote_packet))
                     {
-                        on_remote_packet(packet);
+                        if (packet.player_id == m_local_player_id)
+                        {
+                            if ((event.packet->flags & ENET_PACKET_FLAG_RELIABLE) != 0 &&
+                                (!m_managed_match || (packet.round_id == m_round_id && packet.spawn_generation == m_spawn_generation)))
+                            {
+                                m_local_correction = packet;
+                                m_has_local_correction = true;
+                            }
+                        }
+                        else if (!m_managed_match || packet.round_id == m_round_id)
+                            on_remote_packet(packet);
                     }
                 }
             }
@@ -418,6 +466,7 @@ void NetworkManager::update(
             m_player_names.clear();
             m_player_appearances.clear();
             m_appearance_sent = false;
+            m_has_local_correction = false;
             m_last_car_bump_event_sequence = 0;
             m_has_car_bump_sequence = false;
             m_car_bumps.clear();
@@ -425,6 +474,7 @@ void NetworkManager::update(
             m_has_level_clock_sequence = false;
             m_level_clock_elapsed_ms = m_level_clock_received_ms = 0;
             m_state = State::Failed;
+            m_managed_match=false; m_admission_token.clear(); m_ready_intent=false; m_native_ready_sent=false; m_has_spawn_grant=false; m_approved_map={}; m_match_phase=m_match_mode=0; m_round_id=m_spawn_generation=0; m_race_start_ms=0; m_clock_received_ms=0; m_clock_uncertainty_ms=UINT32_MAX;
             m_last_error = "Disconnected from server";
             printf("[RunwayMP] Disconnected from ENet server.\n");
             break;
@@ -443,6 +493,18 @@ void NetworkManager::update(
     {
         fail_connection("Connection timed out. Check the server address, UDP port, and matching mod versions.");
     }
+    if (m_state == State::Connected && m_managed_match && GetTickCount64() >= m_next_clock_ping_ms) {
+        RunwayProtocol::TimeSyncPacket ping{}; ping.header={RunwayProtocol::Magic,RunwayProtocol::Version,RunwayProtocol::PacketType::TimePing,static_cast<uint16_t>(sizeof(ping))}; ping.client_ms=GetTickCount64();
+        ENetPacket* outgoing=enet_packet_create(&ping,sizeof(ping),0); if (outgoing && enet_peer_send(m_peer,0,outgoing)!=0) enet_packet_destroy(outgoing); m_last_clock_ping_ms=ping.client_ms; m_next_clock_ping_ms=GetTickCount64()+1000;
+    }
+}
+
+bool NetworkManager::take_local_correction(PlayerPacket& packet)
+{
+    if (!m_has_local_correction) return false;
+    packet = m_local_correction;
+    m_has_local_correction = false;
+    return true;
 }
 
 void NetworkManager::send_local_transform(
@@ -470,10 +532,26 @@ void NetworkManager::send_local_transform(
     packet.roll = roll;
     packet.progress = std::isfinite(progress) && progress >= 0.0f && progress <= 1.0f ? progress : -1.0f;
     packet.animation = RunwayMP::valid_vehicle_animation(animation) ? animation : RunwayProtocol::VehicleAnimation{};
+    packet.round_id = m_managed_match ? m_round_id : 0;
+    packet.spawn_generation = m_managed_match ? m_spawn_generation : 0;
 
     ENetPacket *enet_packet = enet_packet_create(&packet, sizeof(packet), 0);
     if (enet_packet && enet_peer_send(m_peer, 0, enet_packet) != 0)
         enet_packet_destroy(enet_packet);
+}
+
+bool NetworkManager::take_spawn_grant(RunwayProtocol::SpawnGrantPacket& packet) { if (!m_has_spawn_grant) return false; packet=m_spawn_grant; m_has_spawn_grant=false; return true; }
+void NetworkManager::request_ready() { if (!m_managed_match) return; RunwayProtocol::MatchActionPacket p{};p.header={RunwayProtocol::Magic,RunwayProtocol::Version,RunwayProtocol::PacketType::Ready,static_cast<uint16_t>(sizeof(p))};p.round_id=m_round_id;send_reliable(&p,sizeof(p),"Could not mark player ready."); }
+void NetworkManager::request_retry() { if (!m_managed_match) return; RunwayProtocol::MatchActionPacket p{};p.header={RunwayProtocol::Magic,RunwayProtocol::Version,RunwayProtocol::PacketType::Retry,static_cast<uint16_t>(sizeof(p))};p.round_id=m_round_id;p.spawn_generation=m_spawn_generation;send_reliable(&p,sizeof(p),"Could not request retry."); }
+void NetworkManager::report_finish() { if (!m_managed_match || !m_approved_map.finish_hook_supported) return; RunwayProtocol::MatchActionPacket p{};p.header={RunwayProtocol::Magic,RunwayProtocol::Version,RunwayProtocol::PacketType::Finish,static_cast<uint16_t>(sizeof(p))};p.round_id=m_round_id;p.spawn_generation=m_spawn_generation;send_reliable(&p,sizeof(p),"Could not report finish."); }
+void NetworkManager::report_death() { if (!m_managed_match) return; RunwayProtocol::MatchActionPacket p{};p.header={RunwayProtocol::Magic,RunwayProtocol::Version,RunwayProtocol::PacketType::Death,static_cast<uint16_t>(sizeof(p))};p.round_id=m_round_id;p.spawn_generation=m_spawn_generation;send_reliable(&p,sizeof(p),"Could not report death."); }
+bool NetworkManager::report_native_ready() {
+    if (!m_managed_match || !m_ready_intent || m_native_ready_sent || !is_connected() || m_session_map.empty() ||
+        m_approved_map.id != m_session_map || !m_approved_map.content_verified ||
+        !m_approved_map.start_anchor_verified) return false;
+    request_ready();
+    m_native_ready_sent = true;
+    return true;
 }
 
 std::string NetworkManager::get_player_name(uint32_t player_id) const {

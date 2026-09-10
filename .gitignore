@@ -6,6 +6,7 @@ bin/
 dist/
 .cache/
 .gocache/
+.tmp-gocache/
 vcpkg_installed/
 .xmake/
 Binaries/
@@ -40,6 +41,7 @@ compile_commands.json
 *.a
 *.lib
 *.exe
+server/runwaymp-dev.exe
 *.pdb
 *.idb
 # Temporary & Backup files

@@ -235,6 +235,78 @@ func TestAuthoritativeMapHostTransferAndEpochEnforcement(t *testing.T) {
 	}
 }
 
+func TestServerAdmissionRejectsImpossibleSharedState(t *testing.T) {
+	server := &enetServer{state: newServerState()}
+	server.handleConnect(&testPeer{})
+	server.state.selectMap(1, "Campaign/Stage-01")
+
+	if _, accepted := server.state.applyTransform(1, clientTransform{
+		Sequence: 1, MapEpoch: 1, Progress: 0,
+	}); !accepted {
+		t.Fatal("initial transform was rejected")
+	}
+
+	if _, accepted := server.state.applyTransform(1, clientTransform{
+		Sequence: 2, MapEpoch: 1, Pos: [3]float32{100000}, Progress: 0,
+	}); accepted {
+		t.Fatal("impossible position jump was accepted")
+	}
+	if got := server.state.Players[1].Pos[0]; got != 0 {
+		t.Fatalf("rejected position changed canonical state: %v", got)
+	}
+
+	if _, accepted := server.state.applyTransform(1, clientTransform{
+		Sequence: 3, MapEpoch: 1, Pos: [3]float32{1}, Progress: 0.25,
+	}); !accepted {
+		t.Fatal("normal progress update was rejected")
+	}
+	if got := server.state.Players[1].Progress; got != 0.25 {
+		t.Fatalf("accepted progress did not update canonical state: %v", got)
+	}
+	server.state.Players[1].LastSeen = time.Now().Add(-250 * time.Millisecond)
+	if _, accepted := server.state.applyTransform(1, clientTransform{
+		Sequence: 4, MapEpoch: 1, Pos: [3]float32{1.5}, Progress: 0.5,
+	}); !accepted {
+		t.Fatal("normal forward progress update was rejected")
+	}
+	if _, accepted := server.state.applyTransform(1, clientTransform{
+		Sequence: 5, MapEpoch: 1, Pos: [3]float32{2}, Progress: 0,
+	}); accepted {
+		t.Fatal("impossible backward progress jump was accepted")
+	}
+	if got := server.state.Players[1].Progress; got != 0.5 {
+		t.Fatalf("rejected backward progress changed canonical state: %v", got)
+	}
+}
+
+func TestRejectedTransformSendsLastAcceptedCorrection(t *testing.T) {
+	server := &enetServer{state: newServerState()}
+	peer := &testPeer{}
+	server.handleConnect(peer)
+	server.state.selectMap(1, "Campaign/Stage-01")
+	server.handleReceive(peer, 0, clientTransformBytes(clientTransform{
+		Sequence: 1, MapEpoch: 1, Pos: [3]float32{10, 20, 30}, Progress: 0,
+	}))
+	packetCount := len(peer.sent)
+
+	server.handleReceive(peer, 0, clientTransformBytes(clientTransform{
+		Sequence: 2, MapEpoch: 1, Pos: [3]float32{100000, 20, 30}, Progress: 0,
+	}))
+	if len(peer.sent) != packetCount+1 {
+		t.Fatalf("rejected transform did not produce one correction: got %d want %d", len(peer.sent), packetCount+1)
+	}
+	correction := peer.sent[len(peer.sent)-1]
+	want := encodeServerTransform(1, clientTransform{Sequence: 1, MapEpoch: 1, Pos: [3]float32{10, 20, 30}, Progress: 0})
+	if string(correction.data) != string(want) {
+		t.Fatal("correction did not preserve the complete last accepted transform")
+	}
+	if correction.channel != 0 || correction.flags != enet.PacketFlagReliable || len(correction.data) != serverTransformSize ||
+		correction.data[5] != packetServerTransform || binary.LittleEndian.Uint32(correction.data[8:12]) != 1 {
+		t.Fatalf("unexpected correction packet: channel=%d flags=%d type=%d size=%d sequence=%d",
+			correction.channel, correction.flags, correction.data[5], len(correction.data), binary.LittleEndian.Uint32(correction.data[8:12]))
+	}
+}
+
 func TestCarBumpsRemainHostControlledAcrossTransfer(t *testing.T) {
 	server := &enetServer{state: newServerState()}
 	host := &testPeer{}

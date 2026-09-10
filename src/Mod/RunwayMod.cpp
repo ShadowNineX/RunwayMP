@@ -9,11 +9,6 @@ RunwayMod::RunwayMod() : CppUserModBase() {
     ModVersion = STR("1.6.1");
     ModDescription = STR("Neodash shared driving multiplayer");
     ModAuthors = STR("Antigravity");
-    register_tab(STR("RunwayMP"), [](CppUserModBase* mod) {
-        using namespace RC;
-        UE4SS_ENABLE_IMGUI()
-        static_cast<RunwayMod*>(mod)->m_menu_mgr.render();
-    });
 }
 
 RunwayMod::~RunwayMod() {
@@ -26,7 +21,7 @@ void RunwayMod::on_unreal_init() {
     m_tick_hook_id = RC::Unreal::Hook::RegisterEngineTickPostCallback(
         [this](auto&, auto*, float, bool) { game_tick(); },
         {false, true, STR("RunwayMP"), STR("MultiplayerGameTick")});
-    RC::Output::send(STR("[RunwayMP] UE game-tick synchronization registered; controls are in the RunwayMP ImGui tab.\n"));
+    RC::Output::send(STR("[RunwayMP] Native Multiplayer menu registered; networking stays idle until selected.\n"));
 }
 
 // Keep SEH in a leaf wrapper; the game-tick reentrancy guard lives above it.
@@ -35,6 +30,7 @@ static bool SafeUpdateManagers(MenuManager& menu, EntityManager& entities, Netwo
     __try {
         menu.update(network);
         entities.update(network);
+        if (entities.take_race_menu_toggle()) menu.toggle_race_menu();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;

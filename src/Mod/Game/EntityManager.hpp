@@ -36,6 +36,9 @@ public:
     // This snapshot is updated by update() on the game thread; callers must
     // consume it from that same thread.
     auto game_status() const -> const GameStatus& { return m_game_status; }
+    // Consumed by MenuManager after update() on the game thread. The native
+    // pause input is suppressed only for an active managed race.
+    bool take_race_menu_toggle() { const bool result = m_request_race_menu; m_request_race_menu = false; return result; }
 
 private:
     struct RemoteState {
@@ -86,6 +89,15 @@ private:
     auto restore_server_rules(bool restore_timer_values = true) -> void;
     auto ensure_integrity_hooks() -> void;
     auto on_local_restart() -> void;
+    auto set_local_input(RC::Unreal::UObject* car, RC::Unreal::UObject* controller, bool enabled) -> void;
+    auto apply_managed_spawn(NetworkManager& net_mgr, RC::Unreal::UObject* world,
+                             RC::Unreal::UObject* car, RC::Unreal::UObject* controller) -> void;
+    // Native level travel is initiated only on the game thread and only after
+    // the master-selected map has passed local catalog/content checks.
+    auto request_managed_travel(NetworkManager& net_mgr,
+                                RC::Unreal::UObject* current_world) -> bool;
+    auto verify_native_start_anchor(NetworkManager& net_mgr,
+                                    RC::Unreal::UObject* current_world) -> bool;
     bool override_level_motion(RC::Unreal::UObject* actor, const RC::StringType& function_name);
 
     RC::Unreal::FWeakObjectPtr m_ghost_car_class;
@@ -133,6 +145,21 @@ private:
     std::chrono::steady_clock::time_point m_bump_ready_after{};
     float m_bump_allowance{300.0f};
     bool m_bump_needs_rearm{true};
+    bool m_discard_local_correction{false};
+    NetworkManager* m_active_network{};
+    bool m_managed_input_held{};
+    bool m_allow_managed_reset{};
+    bool m_has_pending_managed_spawn{};
+    RunwayProtocol::SpawnGrantPacket m_pending_managed_spawn{};
+    uint32_t m_authorized_round{};
+    uint32_t m_authorized_spawn_generation{};
+    uint32_t m_reset_round{};
+    uint32_t m_reset_spawn_generation{};
+    std::string m_managed_travel_target;
+    std::chrono::steady_clock::time_point m_next_managed_travel_attempt{};
+    std::chrono::steady_clock::time_point m_next_start_anchor_check{};
+    bool m_native_start_anchor_verified{};
+    bool m_request_race_menu{};
     VehicleCollision::LocalSettings m_local_collision;
     uint32_t m_game_thread_id{};
     double m_shared_level_seconds{-1.0};

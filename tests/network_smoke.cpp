@@ -211,10 +211,12 @@ int main(int argc, char** argv) {
         require(!received.empty() && (received.back().animation.flags & 16u) == 0, "disabled car bumps retained contact eligibility");
         first.set_rules(RunwayProtocol::DefaultRules | RunwayProtocol::CarBumpsEnabled); pump(100);
         received.clear();
-        for (int sample = 0; sample < 9; ++sample) {
+        const auto contact_deadline = GetTickCount64() + 3000;
+        while (GetTickCount64() < contact_deadline &&
+               (received.empty() || (received.back().animation.flags & 16u) == 0)) {
             first.send_local_transform(epoch, 0, 0, 0, 4900, 0, 0, 0, 0, 0, -1.0f, bump_animation);
             second.send_local_transform(epoch, 0, 0, 0, 5000, 0, 0, 0, 0, 0, -1.0f, bump_animation);
-            pump(100);
+            pump(33);
         }
         require(!received.empty() && (received.back().animation.flags & 16u) != 0, "contact eligibility did not return after fresh coherent grace");
         second.select_map("level1-02");
@@ -227,16 +229,47 @@ int main(int argc, char** argv) {
         first.send_local_transform(epoch, 0, 0, 0, 1, 2, 3, 0, 0, 0);
         pump(100);
         RunwayProtocol::VehicleAnimation animation{}; animation.wheel_z[0] = 12.0f; animation.wheel_z[4] = 44.0f; animation.wheel_spin[3] = 180.0f; animation.wheel_hover[1] = 0.5f; animation.wheel_steer = 25.0f; animation.body_roll = -10.0f; animation.body_pitch = 15.0f; animation.flags = 3;
-        second.send_local_transform(epoch, 100, 200, 300, 12, 34, 56, 10, 20, 30, 0.375f, animation);
-        pump(300);
+        // Pose packets are deliberately unreliable. Stream at the game's send
+        // cadence until observed instead of requiring any single datagram.
+        received.clear();
+        const auto pose_deadline = GetTickCount64() + 2000;
+        while (GetTickCount64() < pose_deadline && (received.empty() || received.back().origin_x != 100)) {
+            second.send_local_transform(epoch, 100, 200, 300, 12, 34, 56, 10, 20, 30, 0.375f, animation);
+            pump(33);
+        }
         require(!received.empty(), "same-level transform not relayed");
         const auto& packet = received.back();
         require(packet.player_id == second.get_local_player_id() && packet.origin_x == 100 &&
                 packet.pos_y == 34 && packet.yaw == 20 && packet.progress == 0.375f && packet.animation.wheel_z[0] == 12.0f && packet.animation.wheel_z[4] == 44.0f && packet.animation.body_pitch == 15.0f && packet.animation.flags == 3, "wire layout, animation, progress or relay identity wrong");
+        PlayerPacket correction{};
+        require(!second.take_local_correction(correction), "normal relay produced a local correction");
+        received.clear();
+        bool corrected = false;
+        const auto correction_deadline = GetTickCount64() + 2000;
+        while (!corrected && GetTickCount64() < correction_deadline) {
+            second.send_local_transform(epoch, 100, 200, 300, 100000, 34, 56, 10, 20, 30, 0.375f, animation);
+            pump(33);
+            corrected = second.take_local_correction(correction);
+        }
+        require(received.empty(), "rejected movement reached a remote player");
+        require(corrected && correction.player_id == second.get_local_player_id() && correction.map_epoch == epoch &&
+                correction.origin_x == 100 && correction.pos_x == 12 && correction.pos_y == 34 &&
+                correction.yaw == 20 && correction.progress == 0.375f,
+                "reliable own-player correction did not preserve accepted pose");
+        require(!first.take_local_correction(correction), "another player's correction moved the receiver");
+        // Rebase the sender while preserving the same absolute world position.
+        const auto rebase_deadline = GetTickCount64() + 2000;
+        while (GetTickCount64() < rebase_deadline && (received.empty() || received.back().origin_x != -100)) {
+            second.send_local_transform(epoch, -100, -200, -300, 212, 434, 656, 10, 20, 30, 0.375f, animation);
+            pump(33);
+        }
+        require(!received.empty() && received.back().origin_x == -100 && received.back().pos_x == 212,
+                "normal rebased relay did not resume after correction");
         received.clear();
         second.send_local_transform(epoch + 1, 0, 0, 0, 7, 8, 9, 0, 0, 0);
         pump(300);
         require(received.empty(), "wrong-map-generation transform leaked");
+        require(!second.take_local_correction(correction), "wrong-map-generation transform caused snap-back");
         first.select_map("level1-02");
         pump(200);
         require(first.get_session_epoch() != epoch && second.get_session_map() == "level1-02",

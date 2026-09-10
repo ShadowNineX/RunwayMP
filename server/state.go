@@ -11,27 +11,37 @@ import (
 )
 
 type PlayerState struct {
-	appearanceRate appearanceRate
-	ID             uint32           `json:"id"`
-	DisplayName    string           `json:"display_name"`
-	Appearance     string           `json:"appearance"`
-	MapEpoch       uint32           `json:"map_epoch"`
-	Origin         [3]int32         `json:"origin"`
-	Pos            [3]float32       `json:"pos"`
-	Rot            [3]float32       `json:"rot"`
-	Progress       float32          `json:"progress"`
-	Animation      vehicleAnimation `json:"animation"`
-	LastSeen       time.Time        `json:"-"`
-	LastSequence   uint32           `json:"last_sequence"`
-	HasTransform   bool             `json:"has_transform"`
-	PreviousWorld  [3]float64       `json:"-"`
-	World          [3]float64       `json:"-"`
-	Velocity       [3]float64       `json:"-"`
-	HasPrevious    bool             `json:"-"`
-	BumpCoherent   bool             `json:"-"`
-	BumpEligibleAt time.Time        `json:"-"`
-	BumpWindowAt   time.Time        `json:"-"`
-	BumpWindowCMPS float32          `json:"-"`
+	appearanceRate  appearanceRate
+	packetRate      packetRate
+	controlRate     packetRate
+	lastCorrection  time.Time
+	lastReport      uint32
+	hasReport       bool
+	movementCredit  float64
+	progressCredit  float64
+	knownProgress   float32
+	ID              uint32           `json:"id"`
+	DisplayName     string           `json:"display_name"`
+	Appearance      string           `json:"appearance"`
+	MapEpoch        uint32           `json:"map_epoch"`
+	RoundID         uint32           `json:"-"`
+	SpawnGeneration uint32           `json:"-"`
+	Origin          [3]int32         `json:"origin"`
+	Pos             [3]float32       `json:"pos"`
+	Rot             [3]float32       `json:"rot"`
+	Progress        float32          `json:"progress"`
+	Animation       vehicleAnimation `json:"animation"`
+	LastSeen        time.Time        `json:"-"`
+	LastSequence    uint32           `json:"last_sequence"`
+	HasTransform    bool             `json:"has_transform"`
+	PreviousWorld   [3]float64       `json:"-"`
+	World           [3]float64       `json:"-"`
+	Velocity        [3]float64       `json:"-"`
+	HasPrevious     bool             `json:"-"`
+	BumpCoherent    bool             `json:"-"`
+	BumpEligibleAt  time.Time        `json:"-"`
+	BumpWindowAt    time.Time        `json:"-"`
+	BumpWindowCMPS  float32          `json:"-"`
 }
 
 type playerNameSnapshot struct {
@@ -55,19 +65,21 @@ type Lobby struct {
 }
 
 type ServerState struct {
-	mu             sync.RWMutex
-	Players        map[uint32]*PlayerState
-	peers          map[uint32]enet.Peer
-	peerIDs        map[enet.Peer]uint32
-	nextID         uint32
-	hostID         uint32
-	activeMapID    string
-	mapEpoch       uint32
-	mapStarted     time.Time
-	rules          byte
-	nextBumpEvent  uint32
-	nextClockEvent uint32
-	bumpPairs      map[[2]uint32]time.Time
+	mu               sync.RWMutex
+	Players          map[uint32]*PlayerState
+	peers            map[uint32]enet.Peer
+	peerIDs          map[enet.Peer]uint32
+	nextID           uint32
+	hostID           uint32
+	activeMapID      string
+	mapEpoch         uint32
+	mapStarted       time.Time
+	managedRaceClock bool
+	managedMode      bool
+	rules            byte
+	nextBumpEvent    uint32
+	nextClockEvent   uint32
+	bumpPairs        map[[2]uint32]time.Time
 }
 
 func newServerState(configuredRules ...byte) *ServerState {
@@ -200,6 +212,8 @@ func (state *ServerState) selectMap(playerID uint32, mapID string) (sessionState
 		player.MapEpoch = 0
 		player.LastSequence = 0
 		player.HasTransform = false
+		player.hasReport = false
+		player.lastCorrection = time.Time{}
 		player.Progress = -1
 		player.HasPrevious = false
 		player.BumpCoherent = false
@@ -259,21 +273,57 @@ type bumpTarget struct {
 }
 
 func (state *ServerState) applyTransform(playerID uint32, packet clientTransform) ([]bumpTarget, bool) {
+	bumps, result := state.applyTransformAt(playerID, packet, time.Now())
+	return bumps, result == transformAccepted
+}
+
+type transformResult byte
+
+const (
+	transformIgnored transformResult = iota
+	transformRejected
+	transformAccepted
+)
+
+func (state *ServerState) applyTransformAt(playerID uint32, packet clientTransform, now time.Time) ([]bumpTarget, transformResult) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
 	player := state.Players[playerID]
 	if player == nil || state.activeMapID == "" || packet.MapEpoch == 0 || packet.MapEpoch != state.mapEpoch {
-		return nil, false
+		return nil, transformIgnored
 	}
-	if player.HasTransform && !sequenceIsNewer(packet.Sequence, player.LastSequence) {
-		return nil, false
+	if !validTransform(packet) || !validProgress(packet.Progress) || !validVehicleAnimation(packet.Animation) {
+		return nil, transformIgnored
 	}
-	now := time.Now()
+	if player.hasReport && !sequenceIsNewer(packet.Sequence, player.lastReport) {
+		return nil, transformIgnored
+	}
+	player.lastReport, player.hasReport = packet.Sequence, true
 	world := worldPosition(packet.Origin, packet.Pos)
+	movementCredit, progressCredit := transformBurstCM, maxProgressJump
 	if player.HasTransform {
 		deltaSeconds := now.Sub(player.LastSeen).Seconds()
+		if deltaSeconds < 0 {
+			return nil, transformRejected
+		}
+		// Spend shared jitter credit, not a fresh allowance per packet. Server
+		// elapsed time refills it; silence never grants an unrestricted rebaseline.
+		elapsed := math.Min(deltaSeconds, maxTransformValidationGapSeconds)
 		step := distance3(world, player.World)
+		available := player.movementCredit + maxAcceptedSpeedCMPS*elapsed
+		if step > available {
+			return nil, transformRejected
+		}
+		movementCredit = math.Min(transformBurstCM, available-step)
+		progressCredit = math.Min(maxProgressJump, player.progressCredit+maxProgressPerSecond*elapsed)
+		if player.knownProgress >= 0 && packet.Progress >= 0 {
+			jump := math.Abs(float64(packet.Progress) - float64(player.knownProgress))
+			if jump > progressCredit {
+				return nil, transformRejected
+			}
+			progressCredit -= jump
+		}
 		player.BumpCoherent = deltaSeconds > 0 && deltaSeconds <= 0.2 && step <= 2500
 		if player.BumpCoherent {
 			for i := range 3 {
@@ -292,9 +342,17 @@ func (state *ServerState) applyTransform(playerID uint32, packet clientTransform
 		player.HasPrevious = true
 	} else {
 		player.BumpCoherent = false
+		player.knownProgress = -1
+	}
+	player.movementCredit, player.progressCredit = movementCredit, progressCredit
+	// An unknown progress sample must not erase the last validated progress.
+	if packet.Progress >= 0 {
+		player.knownProgress = packet.Progress
 	}
 
 	player.MapEpoch = packet.MapEpoch
+	player.RoundID = packet.RoundID
+	player.SpawnGeneration = packet.SpawnGeneration
 	player.Origin = packet.Origin
 	player.Pos = packet.Pos
 	player.World = world
@@ -308,9 +366,33 @@ func (state *ServerState) applyTransform(playerID uint32, packet clientTransform
 		player.BumpEligibleAt = now.Add(750 * time.Millisecond)
 	}
 	if state.rules&ruleCarBumpsEnabled == 0 {
-		return nil, true
+		return nil, transformAccepted
 	}
-	return state.findCarBumpsLocked(playerID, now), true
+	return state.findCarBumpsLocked(playerID, now), transformAccepted
+}
+
+func (state *ServerState) correctionTransform(playerID, epoch uint32, now time.Time) (clientTransform, bool) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	player := state.Players[playerID]
+	if player == nil || !player.HasTransform || state.activeMapID == "" ||
+		epoch != state.mapEpoch || player.MapEpoch != epoch ||
+		(!player.lastCorrection.IsZero() && now.Sub(player.lastCorrection) < 250*time.Millisecond) {
+		return clientTransform{}, false
+	}
+	player.lastCorrection = now
+	return clientTransform{
+		Sequence:        player.LastSequence,
+		MapEpoch:        player.MapEpoch,
+		Origin:          player.Origin,
+		Pos:             player.Pos,
+		Rot:             player.Rot,
+		Progress:        player.Progress,
+		Animation:       player.Animation,
+		RoundID:         player.RoundID,
+		SpawnGeneration: player.SpawnGeneration,
+	}, true
 }
 
 // The sender reports lifecycle state, but it cannot bypass the server's
@@ -375,10 +457,84 @@ func (state *ServerState) sessionSnapshot() sessionState {
 	return state.sessionLocked()
 }
 
+// setManagedMap is called only by the worker configuration path. It does not
+// expose a client-controlled map transition.
+func (state *ServerState) setManagedMap(mapID string, epoch uint32) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.activeMapID, state.mapEpoch, state.mapStarted = mapID, epoch, time.Now()
+	state.managedRaceClock = false
+	state.managedMode = true
+	for _, p := range state.Players {
+		p.HasTransform = false
+		p.hasReport = false
+		p.MapEpoch = 0
+		p.Progress = -1
+		p.HasPrevious = false
+	}
+}
+
+func (state *ServerState) setManagedRaceClock(active bool, now time.Time) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.managedRaceClock = active
+	if active {
+		state.mapStarted = now
+	}
+}
+
+func (state *ServerState) grantManagedSpawn(id uint32, pose clientTransform) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	p := state.Players[id]
+	if p == nil {
+		return
+	}
+	now := time.Now()
+	p.MapEpoch = pose.MapEpoch
+	p.RoundID = pose.RoundID
+	p.SpawnGeneration = pose.SpawnGeneration
+	p.Origin = pose.Origin
+	p.Pos = pose.Pos
+	p.Rot = pose.Rot
+	p.Progress = -1
+	p.Animation = vehicleAnimation{}
+	p.World = worldPosition(pose.Origin, pose.Pos)
+	p.LastSeen = now
+	p.LastSequence = 0
+	p.HasTransform = true
+	p.hasReport = false
+	p.knownProgress = -1
+	p.movementCredit = transformBurstCM
+	p.progressCredit = maxProgressJump
+	p.HasPrevious = false
+	p.BumpCoherent = false
+	p.BumpEligibleAt = now.Add(750 * time.Millisecond)
+}
+
+func (state *ServerState) managedFinishPoseValid(id, epoch, round, generation uint32, min, max [3]float64, now time.Time) bool {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	p := state.Players[id]
+	if p == nil {
+		return false
+	}
+	age := now.Sub(p.LastSeen)
+	if !p.HasTransform || p.MapEpoch != epoch || p.RoundID != round || p.SpawnGeneration != generation || age < 0 || age > 2*time.Second {
+		return false
+	}
+	for i := range 3 {
+		if p.World[i] < min[i] || p.World[i] > max[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (state *ServerState) levelClock(now time.Time) (levelClock, []enet.Peer, bool) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.activeMapID == "" || state.mapEpoch == 0 || state.mapStarted.IsZero() {
+	if state.activeMapID == "" || state.mapEpoch == 0 || state.mapStarted.IsZero() || (state.managedMode && !state.managedRaceClock) {
 		return levelClock{}, nil, false
 	}
 	state.nextClockEvent++

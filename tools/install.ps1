@@ -14,8 +14,8 @@ if (Get-Process -Name Runway-Win64-Shipping -ErrorAction SilentlyContinue) {
 $sources = @{
     'UE4SS.dll' = 'Binaries\Game__Shipping__Win64\UE4SS\UE4SS.dll'
     'dwmapi.dll' = 'Binaries\Game__Shipping__Win64\proxy\dwmapi.dll'
-    'Mods\RunwayMP\dlls\main.dll' = 'dist\Mods\RunwayMP\dlls\main.dll'
-    'Mods\RunwayMP\server\runwaymp.exe' = 'dist\Mods\RunwayMP\server\runwaymp.exe'
+    'Mods\RunwayMP\dlls\main.dll' = 'dist\client\Mods\RunwayMP\dlls\main.dll'
+    'Mods\RunwayMP\client.json' = 'dist\client\Mods\RunwayMP\client.json'
 }
 foreach ($relative in $sources.Keys) {
     if (!(Test-Path -LiteralPath (Join-Path $projectRoot $sources[$relative]))) {
@@ -23,9 +23,6 @@ foreach ($relative in $sources.Keys) {
     }
 }
 $backupRoot = Join-Path $projectRoot ('dist\backups\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
-if (!(Test-Path -LiteralPath (Join-Path $projectRoot 'dist\Mods\RunwayMP\server\server.cfg'))) {
-    throw 'Missing packaged server.cfg. Run tools/package.ps1 first.'
-}
 foreach ($relative in $sources.Keys) {
     $target = Join-Path $gameRoot $relative
     if (Test-Path -LiteralPath $target) {
@@ -38,10 +35,6 @@ foreach ($relative in $sources.Keys) {
 }
 $enabled = Join-Path $gameRoot 'Mods\RunwayMP\enabled.txt'
 if (!(Test-Path -LiteralPath $enabled)) { New-Item -ItemType File -Path $enabled | Out-Null }
-$serverConfig = Join-Path $gameRoot 'Mods\RunwayMP\server\server.cfg'
-if (!(Test-Path -LiteralPath $serverConfig)) {
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'dist\Mods\RunwayMP\server\server.cfg') -Destination $serverConfig
-}
 if ($GraphicsAPI -ne 'keep') {
     # The bundled GLFW/OpenGL backend crashed in glfwPollEventsWin32 during
     # multi-instance testing. DirectX uses UE4SS's other supported backend.

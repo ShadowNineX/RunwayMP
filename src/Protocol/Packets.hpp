@@ -6,7 +6,7 @@
 namespace RunwayProtocol
 {
 constexpr uint32_t Magic = 0x504D5752; // "RWMP" in little-endian byte order.
-constexpr uint8_t Version = 7;
+constexpr uint8_t Version = 8;
 
 enum class PacketType : uint8_t
 {
@@ -24,6 +24,16 @@ enum class PacketType : uint8_t
     PlayerAppearance = 12,
     CarBump = 13,
     LevelClock = 14,
+    Authenticate = 15,
+    MatchState = 16,
+    SpawnGrant = 17,
+    PlayerLifecycle = 18,
+    Ready = 19,
+    Retry = 20,
+    Finish = 21,
+    Death = 22,
+    TimePing = 23,
+    TimePong = 24,
 };
 
 enum RuleFlags : uint8_t
@@ -74,7 +84,7 @@ struct VehicleAnimation
 
 struct ClientTransformPacket
 {
-    PacketHeader header{Magic, Version, PacketType::ClientTransform, 132};
+    PacketHeader header{Magic, Version, PacketType::ClientTransform, 140};
     uint32_t sequence{};
     uint32_t map_epoch{};
     int32_t origin_x{}, origin_y{}, origin_z{};
@@ -82,11 +92,13 @@ struct ClientTransformPacket
     float pitch{}, yaw{}, roll{};
     float progress{-1.0f};
     struct VehicleAnimation animation{};
+    uint32_t round_id{};
+    uint32_t spawn_generation{};
 };
 
 struct PlayerPacket
 {
-    PacketHeader header{Magic, Version, PacketType::ServerTransform, 136};
+    PacketHeader header{Magic, Version, PacketType::ServerTransform, 144};
     uint32_t player_id{};
     uint32_t sequence{};
     uint32_t map_epoch{};
@@ -95,7 +107,16 @@ struct PlayerPacket
     float pitch{}, yaw{}, roll{};
     float progress{-1.0f};
     struct VehicleAnimation animation{};
+    uint32_t round_id{};
+    uint32_t spawn_generation{};
 };
+
+struct AuthenticatePacket { PacketHeader header{Magic, Version, PacketType::Authenticate, 520}; uint16_t token_len{}; uint16_t reserved{}; char token[508]{}; };
+struct MatchStatePacket { PacketHeader header{Magic, Version, PacketType::MatchState, 112}; uint8_t phase{}; uint8_t mode{}; uint8_t map_id_len{}; uint8_t reserved{}; uint32_t round_id{}; uint32_t map_epoch{}; uint32_t reserved2{}; uint64_t deadline_ms{}; char map_id[64]{}; uint64_t race_start_ms{}; uint8_t padding[8]{}; };
+struct TimeSyncPacket { PacketHeader header{}; uint64_t client_ms{}; uint64_t server_ms{}; };
+struct SpawnGrantPacket { PacketHeader header{Magic, Version, PacketType::SpawnGrant, 64}; uint32_t player_id{}; uint32_t round_id{}; uint32_t spawn_generation{}; uint32_t map_epoch{}; int32_t origin_x{}, origin_y{}, origin_z{}; float pos_x{}, pos_y{}, pos_z{}; float pitch{}, yaw{}, roll{}; uint8_t reserved[4]{}; };
+struct PlayerLifecyclePacket { PacketHeader header{Magic, Version, PacketType::PlayerLifecycle, 24}; uint32_t player_id{}; uint32_t round_id{}; uint32_t spawn_generation{}; uint8_t event{}; uint8_t reserved[3]{}; };
+struct MatchActionPacket { PacketHeader header{}; uint32_t round_id{}; uint32_t spawn_generation{}; uint32_t reserved{}; };
 
 struct MapSelectPacket
 {
@@ -181,8 +202,14 @@ static_assert(sizeof(PacketHeader) == 8);
 static_assert(sizeof(WelcomePacket) == 16);
 static_assert(sizeof(PlayerEventPacket) == 16);
 static_assert(sizeof(VehicleAnimation) == 76);
-static_assert(sizeof(ClientTransformPacket) == 132);
-static_assert(sizeof(PlayerPacket) == 136);
+static_assert(sizeof(ClientTransformPacket) == 140);
+static_assert(sizeof(PlayerPacket) == 144);
+static_assert(sizeof(AuthenticatePacket) == 520);
+static_assert(sizeof(MatchStatePacket) == 112);
+static_assert(sizeof(SpawnGrantPacket) == 64);
+static_assert(sizeof(PlayerLifecyclePacket) == 24);
+static_assert(sizeof(MatchActionPacket) == 20);
+static_assert(sizeof(TimeSyncPacket) == 24);
 static_assert(sizeof(MapSelectPacket) == 76);
 static_assert(sizeof(SessionStatePacket) == 88);
 static_assert(sizeof(SetRulesPacket) == 12);

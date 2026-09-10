@@ -5,7 +5,12 @@
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/UObjectGlobals.hpp>
-#include <imgui.h>
+#include <glaze/glaze.hpp>
+#include <glaze/json/generic.hpp>
+#include <fstream>
+#include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <utility>
 #include <algorithm>
 #include <filesystem>
@@ -122,8 +127,6 @@ std::string NeodashSteamDisplayName(NeodashNameSource& source) {
     return display_name;
 }
 } // namespace
-MenuManager::~MenuManager() { stop_server(); }
-
 std::wstring MenuManager::mod_directory() const {
     HMODULE module{};
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -133,62 +136,6 @@ std::wstring MenuManager::mod_directory() const {
     const auto length = GetModuleFileNameW(module, path, 32768);
     if (!length || length >= 32768) return {};
     return std::filesystem::path(path).parent_path().parent_path().wstring();
-}
-
-bool MenuManager::start_server(int port) {
-    if (m_server_process) return false;
-    const auto directory = std::filesystem::path(mod_directory()) / L"server";
-    const auto executable = directory / L"runwaymp.exe";
-    if (!std::filesystem::is_regular_file(executable)) {
-        m_host_error = "Local server is missing. Install the complete RunwayMP package, including the server folder.";
-        return false;
-    }
-    m_server_job = CreateJobObjectW(nullptr, nullptr);
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (!m_server_job || !SetInformationJobObject(m_server_job,
-            JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
-        stop_server();
-        m_host_error = "Windows could not prepare the local server process.";
-        return false;
-    }
-    // No shell or user-provided command text. HTTP stays on loopback.
-    std::wstring command = L"\"" + executable.wstring() + L"\" --config=server.cfg --enet-port=" +
-        std::to_wstring(port) + L" --http-address=127.0.0.1:3000 --name=RunwayMP";
-    STARTUPINFOW startup{sizeof(startup)};
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
-                        directory.c_str(), &startup, &process)) {
-        const auto code = GetLastError();
-        stop_server();
-        m_host_error = "Could not start the local server (Windows error " + std::to_string(code) + ").";
-        return false;
-    }
-    m_server_process = process.hProcess;
-    if (!AssignProcessToJobObject(m_server_job, m_server_process) ||
-        ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
-        TerminateProcess(m_server_process, 1);
-        CloseHandle(process.hThread);
-        stop_server();
-        m_host_error = "Windows could not start the managed server. Run the server separately and use Join.";
-        return false;
-    }
-    CloseHandle(process.hThread);
-    m_host_port = port;
-    m_host_error.clear();
-    return true;
-}
-
-void MenuManager::stop_server() {
-    // This job contains only the server started by this mod, never other hosts.
-    if (m_server_job) { CloseHandle(m_server_job); m_server_job = nullptr; }
-    if (m_server_process) { CloseHandle(m_server_process); m_server_process = nullptr; }
-}
-
-void MenuManager::enqueue(Command command, uint8_t rules) {
-    std::lock_guard lock(m_mutex);
-    if (m_request.command == Command::None) m_request = {command, m_address, m_port, rules};
 }
 
 void MenuManager::refresh_display_name(NetworkManager& network, bool force) {
@@ -216,189 +163,400 @@ void MenuManager::refresh_display_name(NetworkManager& network, bool force) {
     }
 }
 
-void MenuManager::update(NetworkManager& network) {
-    // Run before processing a Join/Host request so the initial welcome packet
-    // receives the same display name as later automatic refreshes.
-    refresh_display_name(network);
-    Request request;
-    {
-        std::lock_guard lock(m_mutex);
-        request = std::exchange(m_request, {});
-    }
-    if (m_server_process && WaitForSingleObject(m_server_process, 0) == WAIT_OBJECT_0) {
-        stop_server();
-        network.shutdown();
-        m_host_error = "Local server stopped. Check whether the UDP game port or HTTP port 3000 is already in use.";
-    }
-    switch (request.command) {
-    case Command::Join:
-        if (!RunwayMP::validate_endpoint(request.address, request.port, m_host_error)) break;
-        m_endpoint = request.address + ":" + std::to_string(request.port);
-        network.initialize(request.address, static_cast<uint16_t>(request.port), m_display_name);
-        break;
-    case Command::Host:
-        if (!RunwayMP::validate_endpoint("127.0.0.1", request.port, m_host_error)) break;
-        if (start_server(request.port)) {
-            m_endpoint = "127.0.0.1:" + std::to_string(request.port);
-            network.initialize("127.0.0.1", static_cast<uint16_t>(request.port), m_display_name);
-        }
-        break;
-    case Command::Disconnect: network.shutdown(); break;
-    case Command::SetRules: network.set_rules(request.rules); break;
-    case Command::RejoinHost:
-        if (m_server_process) network.initialize("127.0.0.1", static_cast<uint16_t>(m_host_port), m_display_name);
-        break;
-    case Command::StopHost:
-        network.shutdown();
-        stop_server();
-        m_host_error.clear();
-        break;
-    case Command::None: break;
-    }
-    // Welcome can assign a new player ID during the same tick. Send the name
-    // for that identity immediately rather than waiting for the next poll.
-    refresh_display_name(network, request.command == Command::Join || request.command == Command::Host ||
-                                       request.command == Command::RejoinHost);
+namespace {
+using Json = glz::generic;
+const Json& field(const Json& value, const std::string& key) {
+    static const Json empty;
+    if (!value.is_object()) return empty;
+    const auto& object = value.get_object();
+    const auto it = object.find(key);
+    return it == object.end() ? empty : it->second;
+}
+std::string text(const Json& value) { return value.is_string() ? value.get_string() : std::string{}; }
+std::string text(const Json& value, const std::string& key) { return text(field(value, key)); }
+uint32_t number(const Json& value, const std::string& key) {
+    const auto& n = field(value, key);
+    return n.is_number() && n.get_number() >= 0 && n.get_number() <= UINT32_MAX ? static_cast<uint32_t>(n.get_number()) : 0;
+}
+bool boolean(const Json& value, const std::string& key) {
+    const auto& b = field(value, key);
+    return b.is_boolean() && b.get_boolean();
+}
+std::string json(const Json& value) {
+    const auto result = glz::write_json(value);
+    return result ? *result : std::string{};
+}
+bool safe_id(const std::string& value) {
+    return !value.empty() && value.size() <= 128 && std::all_of(value.begin(), value.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    });
+}
+std::string seconds_text(double value) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(1) << (std::max)(0.0, value);
+    return out.str();
+}
 }
 
-void MenuManager::publish(const NetworkManager& network, const std::string& level,
-                         uint32_t visible, const std::string& game_status) {
-    Snapshot snapshot;
-    snapshot.state = network.get_state();
-    snapshot.player_id = network.get_local_player_id();
-    snapshot.player_name = network.get_player_name(snapshot.player_id);
-    snapshot.name_source = m_display_name_source;
-    snapshot.players = network.get_player_count();
-    snapshot.host_id = network.get_host_id();
-    snapshot.server_level = network.get_session_map();
-    snapshot.deleter_enabled = network.is_deleter_enabled();
-    snapshot.timer_enabled = network.is_timer_enabled();
-    snapshot.car_bumps_enabled = network.is_car_bumps_enabled();
-    snapshot.ping = network.get_ping_ms();
-    snapshot.visible = visible;
-    snapshot.hosting = m_server_process != nullptr;
-    snapshot.endpoint = m_endpoint;
-    snapshot.error = m_host_error.empty() ? network.get_last_error() : m_host_error;
-    snapshot.level = level;
-    snapshot.game_status = game_status;
-    std::lock_guard lock(m_mutex);
-    m_snapshot = std::move(snapshot);
-}
+MenuManager::MenuManager() : m_content(std::filesystem::path(mod_directory())) {}
+MenuManager::~MenuManager() = default;
 
-void MenuManager::report_fault(const std::string& error) {
-    stop_server();
-    std::lock_guard lock(m_mutex);
-    m_request = {};
-    m_snapshot = {};
-    m_snapshot.faulted = true;
-    m_snapshot.state = NetworkManager::State::Failed;
-    m_snapshot.error = error;
-    m_snapshot.game_status = "Synchronization stopped after a game integration fault. Restart the game.";
-}
-
-void MenuManager::render() {
-    Snapshot snapshot;
-    bool pending;
-    {
-        std::lock_guard lock(m_mutex);
-        snapshot = m_snapshot;
-        pending = m_request.command != Command::None;
+bool MenuManager::send(const std::string& tag, const std::string& method, const std::string& path, const std::string& body) {
+    if (method != "GET" && tag != "auth" && tag != "exit" && m_mutating) return false;
+    if (!m_platform.request(tag, method, path, body)) {
+        m_view.error = "A service request is already pending. Please wait.";
+        return false;
     }
-    const bool connecting = snapshot.state == NetworkManager::State::Connecting;
-    const bool connected = snapshot.state == NetworkManager::State::Connected;
-    const bool active = connecting || connected;
-    const bool session_host = connected && snapshot.player_id != 0 &&
-                              snapshot.host_id == snapshot.player_id;
-    ImGui::PushFont(nullptr, std::max(20.0f, ImGui::GetStyle().FontSizeBase));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 7));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 9));
-    // UE4SS's outer window disables scrolling; keep our controls reachable
-    // when the debug window is smaller than the session panel.
-    ImGui::BeginChild("RunwayMPContent");
-    ImGui::PushTextWrapPos();
-    ImGui::TextUnformatted("RunwayMP");
-    ImGui::TextWrapped("One server, one shared level. The session host chooses the track. Car bumps are host-controlled and experimental.");
-    ImGui::Spacing();
-    ImGui::SeparatorText("Connection");
-    ImGui::TextUnformatted(connected ? "Connected" : connecting ? "Joining server..." : "Offline");
-    if (!snapshot.endpoint.empty()) ImGui::Text("Server: %s", snapshot.endpoint.c_str());
-    if (!snapshot.error.empty()) ImGui::TextWrapped("%s", snapshot.error.c_str());
-    if (snapshot.faulted) {
-        ImGui::TextWrapped("%s", snapshot.game_status.c_str());
-        ImGui::PopTextWrapPos();
-        ImGui::EndChild();
-        ImGui::PopStyleVar(2);
-        ImGui::PopFont();
+    if (method != "GET" && tag != "auth" && tag != "exit") m_mutating = true;
+    return true;
+}
+
+void MenuManager::enter(NetworkManager& network) {
+    if (m_view.open || m_faulted) return;
+    m_view = {};
+    m_view.open = true;
+    m_view.status = "Connecting to multiplayer…";
+    m_authenticated = m_auth_sent = m_leaving = m_mutating = false;
+    m_catalog.clear();
+    Json configuration;
+    const auto path = std::filesystem::path(mod_directory()) / "client.json";
+    std::ifstream input(path, std::ios::binary);
+    std::string contents;
+    if (input) {
+        contents.resize(8193);
+        input.read(contents.data(), static_cast<std::streamsize>(contents.size()));
+        contents.resize(static_cast<size_t>(input.gcount()));
+    }
+    if (contents.empty() || contents.size() > 8192 || glz::read_json(configuration, contents)) {
+        m_view.error = "Multiplayer is not configured. Install the operator's client package with client.json.";
         return;
     }
-    ImGui::BeginDisabled(active || pending || snapshot.hosting);
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
-    ImGui::InputText("Server IPv4", m_address, sizeof(m_address));
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
-    ImGui::InputInt("UDP port", &m_port, 0);
-    const bool valid = RunwayMP::validate_endpoint(m_address, m_port, m_form_error);
-    if (!valid) ImGui::TextWrapped("%s", m_form_error.c_str());
-    ImGui::BeginDisabled(!valid);
-    if (ImGui::Button("Join server")) enqueue(Command::Join);
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(m_port < 1 || m_port > 65535);
-    if (ImGui::Button("Host locally")) enqueue(Command::Host);
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-    ImGui::BeginDisabled(pending);
-    if (active && ImGui::Button(connecting ? "Cancel connection" : "Disconnect")) enqueue(Command::Disconnect);
-    if (snapshot.hosting) {
-        ImGui::TextWrapped("Your local server is running. Friends join using your PC's LAN or VPN IPv4 address and this UDP port.");
-        if (!active && ImGui::Button("Rejoin my server")) enqueue(Command::RejoinHost);
-        if (ImGui::Button("Stop hosting and disconnect everyone")) enqueue(Command::StopHost);
+    if (!m_platform.open(text(configuration, "master_url"), boolean(configuration, "allow_loopback_http"), m_view.error)) return;
+    refresh_display_name(network, true);
+    if (!m_identity.begin()) { m_view.error = m_identity.error(); return; }
+    m_auth_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    m_view.status = "Verifying your existing Steam session…";
+}
+
+void MenuManager::leave(NetworkManager& network) {
+    if (m_leaving) return;
+    network.shutdown();
+    m_identity.cancel();
+    m_platform.cancel_pending();
+    m_content.cancel(++m_content_generation);
+    m_leaving = true;
+    m_view.status = "Leaving multiplayer…";
+    m_view.error.clear();
+    m_leave_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    if (!m_authenticated || !send("exit", "DELETE", "/v1/session")) finish_leave();
+}
+
+void MenuManager::finish_leave() {
+    m_platform.close();
+    m_identity.cancel();
+    m_view = {};
+    m_authenticated = m_auth_sent = m_leaving = m_queued = m_mutating = false;
+    m_room_id.clear(); m_worker_id.clear(); m_player_id.clear(); m_catalog.clear();
+    m_prepared_manifest.clear(); m_approved_metadata = {};
+    m_native.close();
+}
+
+void MenuManager::refresh() {
+    if (!m_authenticated || m_leaving) return;
+    send("catalog", "GET", "/v1/catalog");
+    send("directory", "GET", "/v1/directory");
+    send("me", "GET", "/v1/me");
+    m_next_poll = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+}
+
+void MenuManager::prepare_content(NetworkManager& network, const std::string& manifest) {
+    if (manifest.empty() || manifest == m_prepared_manifest) return;
+    m_prepared_manifest = manifest;
+    m_content.cancel(++m_content_generation);
+    Json map;
+    if (glz::read_json(map, manifest)) return;
+    NetworkManager::ApprovedMapMetadata approved;
+    approved.id = text(map, "id"); approved.revision = text(map, "revision");
+    approved.content_hash = text(map, "sha256");
+    std::transform(approved.content_hash.begin(), approved.content_hash.end(), approved.content_hash.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    approved.build_identifier = text(map, "build_identifier");
+    approved.custom_content = boolean(map, "custom_content") || !text(map, "download_url").empty();
+    const auto& start = field(map, "start");
+    const auto& rotation = field(map, "rotation");
+    auto vector = [](const Json& array, float& x, float& y, float& z) {
+        if (!array.is_array() || array.get_array().size() != 3) return false;
+        float* outputs[]{&x, &y, &z};
+        for (size_t i = 0; i < 3; ++i) {
+            const auto& number = array.get_array()[i];
+            if (!number.is_number() || !std::isfinite(number.get_number()) || std::fabs(number.get_number()) > 2200000000.0) return false;
+            *outputs[i] = static_cast<float>(number.get_number());
+        }
+        return true;
+    };
+    approved.expected_start_present = vector(start, approved.expected_start_x, approved.expected_start_y, approved.expected_start_z) &&
+        vector(rotation, approved.expected_pitch, approved.expected_yaw, approved.expected_roll);
+    // Download verification and native start/finish discovery are independent.
+    // The manifest itself never proves that this installation loaded its map.
+    m_approved_metadata = approved;
+    network.set_approved_map(approved);
+    if (approved.custom_content) {
+        m_view.status = "Downloading and validating the approved map…";
+        if (!m_content.download(m_content_generation, {text(map, "download_url"), approved.content_hash, number(map, "max_bytes")}))
+            m_view.error = "The approved map manifest cannot be downloaded safely.";
+    } else {
+        m_view.status = "Waiting for native campaign revision verification.";
     }
-    ImGui::EndDisabled();
-    ImGui::Spacing();
-    ImGui::SeparatorText("Session");
-    if (connected) {
-        ImGui::Text("Driving as: %s", snapshot.player_name.c_str());
-        if (!snapshot.name_source.empty()) ImGui::Text("Name source: %s", snapshot.name_source.c_str());
-        ImGui::Text("Player %u  |  %u online  |  %u ms", snapshot.player_id, snapshot.players, snapshot.ping);
-        ImGui::Text("Remote cars on this level: %u", snapshot.visible);
-        ImGui::Text("Session host: player %u%s", snapshot.host_id,
-                    snapshot.host_id == snapshot.player_id ? " (you)" : "");
-        ImGui::Text("Server level: %s", snapshot.server_level.empty() ? "Waiting for host" : snapshot.server_level.c_str());
+}
+
+void MenuManager::action(NetworkManager& network, const NativeMenu::Action& a) {
+    using A = NativeMenu::ActionKind;
+    if (a.kind == A::OpenMultiplayer) { enter(network); return; }
+    if (a.kind == A::CloseMultiplayer) { leave(network); return; }
+    if (!m_authenticated || m_leaving || m_faulted) return;
+    Json body;
+    const auto room_path = "/v1/rooms/" + m_room_id;
+    switch (a.kind) {
+    case A::Refresh:
+        if (network.get_state() == NetworkManager::State::Failed && !m_room_id.empty()) {
+            m_worker_id.clear();
+            send("reconnect", "POST", room_path + "/reconnect", "{}");
+        } else refresh();
+        break;
+    case A::QuickPlay:
+        if (send("queue", "POST", "/v1/queue", R"({"mode":"retry"})")) { m_queued = true; m_view.status = "Finding a race for your party…"; }
+        break;
+    case A::CancelQueue: send("cancel_queue", "DELETE", "/v1/queue"); break;
+    case A::CreateRoom: {
+        if (m_catalog.empty()) { m_view.error = "No approved maps are available."; break; }
+        const auto& map = m_catalog.begin()->second;
+        body["name"] = m_display_name.empty() ? "Custom match" : m_display_name + "'s match";
+        body["public"] = false;
+        body["mode"] = "retry";
+        Json selected; selected["id"] = map.id; selected["revision"] = map.revision;
+        body["playlist"] = Json::array_t{selected};
+        send("create", "POST", "/v1/rooms", json(body));
+        break;
     }
-    if (!snapshot.level.empty()) ImGui::Text("Level: %s", snapshot.level.c_str());
-    ImGui::TextWrapped("%s", snapshot.game_status.c_str());
-    if (connected) {
-        ImGui::Spacing();
-        ImGui::SeparatorText("Server rules");
-        if (session_host) {
-            ImGui::BeginDisabled(pending);
-            bool deleter = snapshot.deleter_enabled, timer = snapshot.timer_enabled;
-            bool car_bumps = snapshot.car_bumps_enabled;
-            const auto rules = [&]() {
-                return static_cast<uint8_t>((deleter ? RunwayProtocol::DeleterEnabled : 0) |
-                                            (timer ? RunwayProtocol::TimerEnabled : 0) |
-                                            (car_bumps ? RunwayProtocol::CarBumpsEnabled : 0));
-            };
-            if (ImGui::Checkbox("Deleter enabled", &deleter))
-                enqueue(Command::SetRules, rules());
-            if (ImGui::Checkbox("Race timer enabled", &timer))
-                enqueue(Command::SetRules, rules());
-            if (ImGui::Checkbox("Car bumps (experimental)", &car_bumps))
-                enqueue(Command::SetRules, rules());
-            ImGui::EndDisabled();
-            ImGui::TextWrapped("Disabling is immediate. Re-enabling the deleter takes effect on your next restart.");
-        } else {
-            ImGui::Text("Deleter: %s", snapshot.deleter_enabled ? "Enabled" : "Disabled");
-            ImGui::Text("Race timer: %s", snapshot.timer_enabled ? "Enabled" : "Disabled");
-            ImGui::Text("Car bumps: %s", snapshot.car_bumps_enabled ? "Enabled (experimental)" : "Disabled");
+    case A::JoinRoom:
+        if (safe_id(a.value)) send("join", "POST", "/v1/rooms/" + a.value + "/join", "{}");
+        break;
+    case A::JoinCode:
+        body["code"] = a.value; send("join", "POST", "/v1/rooms/join-code", json(body)); break;
+    case A::CreateParty: send("party", "POST", "/v1/parties", "{}"); break;
+    case A::JoinParty:
+        body["code"] = a.value; send("party", "POST", "/v1/parties/join", json(body)); break;
+    case A::LeaveParty: send("party", "DELETE", "/v1/parties/leave"); break;
+    case A::SetPartyReady:
+        body["ready"] = !m_view.party.ready; send("party_ready", "POST", "/v1/parties/ready", json(body)); break;
+    case A::ToggleRaceMenu: m_view.race_menu_open = !m_view.race_menu_open; break;
+    case A::Retry: network.request_retry(); break;
+    case A::LeaveMatch:
+    case A::LeaveRoom:
+        if (!m_room_id.empty()) { network.shutdown(); send("leave_room", "DELETE", room_path + "/leave"); }
+        break;
+    case A::SetReady:
+        body["ready"] = !m_view.lobby.ready;
+        if (!m_room_id.empty()) send(m_view.lobby.ready ? "unready" : "ready", "POST", room_path + "/ready", json(body));
+        break;
+    case A::StartMatch:
+        if (!m_room_id.empty()) send("start", "POST", room_path + "/start", "{}");
+        break;
+    case A::SelectMap:
+    case A::TogglePrivacy:
+    case A::SetMode: {
+        const auto it = m_catalog.find(a.kind == A::SelectMap ? a.value : m_selected_map);
+        if (it == m_catalog.end() || m_room_id.empty()) break;
+        Json selected; selected["id"] = it->second.id; selected["revision"] = it->second.revision;
+        body["name"] = m_room_name;
+        body["public"] = a.kind == A::TogglePrivacy ? m_view.lobby.private_room : !m_view.lobby.private_room;
+        body["mode"] = (a.kind == A::SetMode ? a.rules : m_view.lobby.rules) == NativeMenu::Rules::OneLife ? "one_life" : "retry";
+        body["playlist"] = Json::array_t{selected};
+        send("settings", "PUT", room_path + "/settings", json(body));
+        break;
+    }
+    case A::SuggestMap:
+    case A::VoteMap: {
+        const auto it = m_catalog.find(a.value);
+        if (it == m_catalog.end() || m_room_id.empty()) break;
+        body["id"] = it->second.id; body["revision"] = it->second.revision;
+        send("vote", "POST", room_path + (a.kind == A::VoteMap ? "/vote" : "/suggest"), json(body));
+        break;
+    }
+    default: break;
+    }
+}
+
+void MenuManager::response(NetworkManager& network, const PlatformClient::Response& reply) {
+    if (!m_view.open || reply.generation != m_platform.generation()) return;
+    if (m_leaving) { if (reply.tag == "exit") finish_leave(); return; }
+    Json value;
+    const bool invalid = !reply.body.empty() && static_cast<bool>(glz::read_json(value, reply.body));
+    if (reply.tag != "catalog" && reply.tag != "directory" && reply.tag != "me" && reply.tag != "auth") m_mutating = false;
+    if (!reply.error.empty() || invalid || reply.status < 200 || reply.status >= 300) {
+        m_view.error = !reply.error.empty() ? reply.error : invalid ? "The service returned an invalid response." : text(value, "error");
+        if (m_view.error.empty()) m_view.error = "The service request failed.";
+        if (reply.status == 401) { m_authenticated = false; network.shutdown(); m_view.status = "Steam authentication expired. Leave and open Multiplayer to reconnect."; }
+        if (reply.tag == "queue") m_queued = false;
+        return;
+    }
+    m_view.error.clear();
+    if (reply.tag == "auth") {
+        const auto token = text(value, "access_token");
+        m_player_id = text(value, "player_id");
+        if (token.empty() || m_player_id != m_identity.steam_id()) { m_view.error = "The service returned an invalid Steam identity."; return; }
+        m_platform.set_token(token); m_authenticated = true;
+        m_view.status = "Choose a race or create a custom match.";
+        refresh();
+        return;
+    }
+    if (reply.tag == "catalog") {
+        const auto& maps = field(value, "maps");
+        m_catalog.clear(); m_view.maps.clear();
+        if (maps.is_array()) for (const auto& map : maps.get_array()) {
+            if (m_catalog.size() >= 512) break;
+            auto id = text(map, "id"), revision = text(map, "revision");
+            if (id.empty() || revision.empty() || id.size() > 128 || revision.size() > 128) continue;
+            const auto key = id + "@" + revision;
+            auto name = text(map, "display_name");
+            if (name.empty()) name = id;
+            m_catalog[key] = {id, revision, name, json(map)};
+            m_view.maps.push_back({key, name});
+        }
+        return;
+    }
+    if (reply.tag == "directory") {
+        m_view.rooms.clear();
+        const auto& rooms = field(value, "rooms");
+        if (rooms.is_array()) for (const auto& room : rooms.get_array()) {
+            if (m_view.rooms.size() >= 128) break;
+            NativeMenu::Room item;
+            item.id = text(room, "id"); item.name = text(room, "name"); item.mode = text(room, "mode"); item.phase = text(room, "phase");
+            item.players = number(room, "players"); item.max_players = number(room, "capacity");
+            const auto& playlist = field(room, "playlist");
+            if (playlist.is_array() && !playlist.get_array().empty()) item.map = text(playlist.get_array().front(), "display_name");
+            if (safe_id(item.id)) m_view.rooms.push_back(std::move(item));
+        }
+        return;
+    }
+    if (reply.tag == "cancel_queue") { m_queued = false; network.shutdown(); }
+    if (reply.tag == "leave_room" || reply.tag == "cancel_queue") { m_room_id.clear(); m_worker_id.clear(); m_view.lobby = {}; m_view.screen = NativeMenu::Screen::Browser; }
+    if (reply.tag == "ready") { m_view.lobby.ready = true; network.set_ready_intent(true); }
+    if (reply.tag == "unready") { m_view.lobby.ready = false; network.set_ready_intent(false); }
+    if (reply.tag == "me") {
+        const auto& party = field(value, "party");
+        m_view.party = {};
+        if (party.is_object()) {
+            m_view.party.active = true; m_view.party.leader = text(party, "leader") == m_player_id;
+            m_view.party.code = text(party, "invite_code");
+            m_view.party.ready = boolean(party, "own_ready");
+            const auto& players = field(party, "players");
+            m_view.party.members = players.is_array() ? static_cast<uint32_t>(players.get_array().size()) : 0;
         }
     }
-    ImGui::Spacing();
-    ImGui::SeparatorText("Play together");
-    ImGui::TextWrapped("1. The host chooses a level in Neodash.\n2. Everyone selects the Server level shown above. Other tracks cannot participate in this session.\n3. Pause and reset affect only your game. Other drivers continue.");
-    ImGui::TextWrapped("Automatic level travel and synchronized race starts are not enabled yet. For internet play, use a reachable server or a shared VPN; direct hosting needs the UDP game port forwarded.");
-    ImGui::PopTextWrapPos();
-    ImGui::EndChild();
-    ImGui::PopStyleVar(2);
-    ImGui::PopFont();
+    const auto& room = field(value, "room");
+    if (room.is_object()) {
+        const auto id = text(room, "id");
+        if (!safe_id(id)) { m_view.error = "The service returned an invalid room."; return; }
+        m_queued = false; m_room_id = id; m_room_name = text(room, "name");
+        auto& lobby = m_view.lobby;
+        lobby.active = true; lobby.id = id; lobby.name = m_room_name;
+        lobby.players = number(room, "players"); lobby.max_players = number(room, "capacity");
+        lobby.owner = text(value, "owner_id") == m_player_id;
+        lobby.private_room = !boolean(room, "public");
+        m_view.join_code = text(value, "join_code");
+        if (m_view.join_code.empty()) m_view.join_code = text(room, "join_code");
+        lobby.can_start = lobby.owner && boolean(value, "can_start");
+        if (reply.tag == "me") {
+            lobby.ready = boolean(value, "own_ready");
+            network.set_ready_intent(lobby.ready);
+        }
+        lobby.rules = text(room, "mode") == "one_life" ? NativeMenu::Rules::OneLife : NativeMenu::Rules::Retry;
+        const auto& playlist = field(room, "playlist");
+        std::string manifest;
+        if (playlist.is_array() && !playlist.get_array().empty()) {
+            const auto& map = playlist.get_array().front();
+            m_selected_map = text(map, "id") + "@" + text(map, "revision");
+            lobby.map_id = m_selected_map;
+            manifest = json(map);
+        }
+        m_view.screen = NativeMenu::Screen::Lobby;
+        m_view.status = "Room: " + m_room_name + " · " + text(room, "phase");
+        const auto& worker = field(room, "worker");
+        const auto token = text(value, "admission_token");
+        const auto instance = text(worker, "instance_id");
+        const auto ip = text(worker, "ip");
+        const auto port = number(worker, "port");
+        // Only authenticated master assignments can select an ENet endpoint.
+        if (!token.empty() && !network.is_active() && instance != m_worker_id && port > 0 && port <= 65535 && !ip.empty()) {
+            m_worker_id = instance;
+            if (!network.initialize(ip, static_cast<uint16_t>(port), m_display_name, token)) m_view.error = network.get_last_error();
+            m_prepared_manifest.clear();
+        }
+        prepare_content(network, manifest);
+    } else if (reply.tag == "me" && !m_room_id.empty() && !m_mutating) {
+        network.shutdown(); m_room_id.clear(); m_worker_id.clear(); m_view.lobby = {}; m_view.screen = NativeMenu::Screen::Browser;
+    }
+    if (reply.tag != "me") m_next_poll = {};
+}
+
+void MenuManager::update(NetworkManager& network) {
+    for (const auto& a : m_native.take_actions()) action(network, a);
+    if (m_view.open) {
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& reply : m_platform.take_responses()) response(network, reply);
+        for (const auto& result : m_content.take_results()) {
+            if (m_leaving || result.request_generation != m_content_generation || result.sha256 != m_approved_metadata.content_hash) continue;
+            if (!result.error.empty()) { m_view.error = result.error; continue; }
+            if (result.path.empty()) continue;
+            const auto path = result.path.u8string();
+            m_approved_metadata.cache_path.assign(reinterpret_cast<const char*>(path.data()), path.size());
+            m_approved_metadata.content_verified = true;
+            network.set_approved_map(m_approved_metadata);
+            m_view.status = "Map download verified. Waiting for native loading and spawn preparation.";
+        }
+        if (m_leaving && now >= m_leave_deadline) finish_leave();
+        if (!m_leaving && m_platform.active()) {
+            if (!m_auth_sent && m_identity.poll() == RunwayMP::SteamIdentity::State::Ready) {
+                Json proof; proof["ticket"] = m_identity.ticket_hex(); proof["steam_id"] = m_identity.steam_id();
+                m_auth_sent = send("auth", "POST", "/v1/auth", json(proof));
+            }
+            if (!m_authenticated && m_identity.poll() == RunwayMP::SteamIdentity::State::Failed) m_view.error = m_identity.error();
+            if (!m_authenticated && now >= m_auth_deadline && m_view.error.empty()) m_view.error = "Steam authentication timed out. Leave and retry Multiplayer.";
+            if (m_authenticated) {
+                refresh_display_name(network);
+                if (now >= m_next_poll && !m_mutating) refresh();
+                if (network.get_state() == NetworkManager::State::Failed) m_view.error = network.get_last_error();
+                if (network.is_managed_match()) {
+                    if (network.match_phase() == 3 || network.match_phase() == 4) {
+                        m_view.status = network.clock_ready() ? "Starting in " + seconds_text(network.phase_remaining_seconds()) + " s" : "Synchronizing the race clock…";
+                    } else if (network.match_phase() == 5) {
+                        m_view.screen = NativeMenu::Screen::Racing;
+                        m_view.status = network.clock_ready() ? "Race " + seconds_text(network.race_time_seconds()) + " s · " + m_game_status : "Clock synchronization stale; waiting for the server.";
+                    } else if (network.match_phase() == 6) {
+                        m_view.screen = NativeMenu::Screen::Results;
+                        m_view.status = "Round complete. Vote for the next approved map.";
+                    } else if (!m_game_status.empty()) m_view.status = m_game_status;
+                }
+            }
+        }
+    }
+    const bool available = m_authenticated && !m_leaving && !m_mutating && !m_faulted;
+    m_view.refresh_available = available;
+    m_view.quick_play_available = available && !m_queued && m_room_id.empty() && (!m_view.party.active || m_view.party.leader);
+    m_view.create_room_available = m_view.quick_play_available && !m_catalog.empty();
+    m_view.join_code_available = m_view.quick_play_available;
+    m_view.party_available = available && m_room_id.empty();
+    m_view.name = m_display_name;
+    m_view.queued = m_queued;
+    m_native.update(m_view);
+}
+
+void MenuManager::publish(const NetworkManager&, const std::string&, uint32_t, const std::string& game_status) {
+    m_game_status = game_status;
+}
+void MenuManager::report_fault(const std::string& error) {
+    m_faulted = true;
+    m_platform.close();
+    m_identity.cancel();
+    m_view.error = error;
 }

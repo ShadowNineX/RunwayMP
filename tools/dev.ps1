@@ -13,8 +13,8 @@ $projectRoot = Split-Path $PSScriptRoot -Parent
 $gameRoot = 'G:\SteamLibrary\steamapps\common\Neodash'
 $gameBinaryDirectory = Join-Path $gameRoot 'Runway\Binaries\Win64'
 $gameLauncher = Join-Path $gameRoot 'Runway.exe'
-$serverDirectory = Join-Path $gameBinaryDirectory 'Mods\RunwayMP\server'
-$serverExecutable = Join-Path $serverDirectory 'runwaymp.exe'
+$serverDirectory = Join-Path $projectRoot 'server'
+$serverExecutable = Join-Path $serverDirectory 'runwaymp-dev.exe'
 $serverConfig = if ([string]::IsNullOrWhiteSpace($ServerConfigPath)) {
     Join-Path $serverDirectory 'server.cfg'
 } else {
@@ -65,8 +65,16 @@ if ($Stop) {
     return
 }
 
-foreach ($path in @($gameLauncher, $serverExecutable, $serverConfig)) {
-    if (!(Test-Path -LiteralPath $path)) { throw "Required dev file is missing: $path. Run task deploy first." }
+foreach ($path in @($gameLauncher, $serverConfig)) {
+    if (!(Test-Path -LiteralPath $path)) { throw "Required dev file is missing: $path. Run tools/install.ps1 first." }
+}
+if (!(Test-Path -LiteralPath $serverExecutable)) {
+    $previousLocation = Get-Location
+    try {
+        Set-Location $serverDirectory
+        & go build -o $serverExecutable .
+        if ($LASTEXITCODE -ne 0) { throw 'Local development relay build failed.' }
+    } finally { Set-Location $previousLocation }
 }
 
 if (Test-Path -LiteralPath $stateFile) {

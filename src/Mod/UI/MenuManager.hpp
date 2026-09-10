@@ -1,54 +1,53 @@
 #pragma once
 #include "../../Network/NetworkManager.hpp"
+#include "../../Network/PlatformClient.hpp"
+#include "../../Network/SteamIdentity.hpp"
+#include "../../Network/ContentCache.hpp"
+#include "NativeMenu.hpp"
 #include <chrono>
-#include <mutex>
+#include <map>
 #include <string>
 
-// Only copied status and commands cross between the game and ImGui threads.
+// UI and ENet run on EngineTickPost. Only copied HTTP data crosses threads.
 class MenuManager {
 public:
-    MenuManager() = default;
+    MenuManager();
     ~MenuManager();
-    void render();
     void update(NetworkManager& network);
     void publish(const NetworkManager& network, const std::string& level,
                  uint32_t visible, const std::string& game_status);
     void report_fault(const std::string& error);
+    bool multiplayer_active() const { return m_view.open; }
+    void toggle_race_menu() { if (m_view.open) m_view.race_menu_open = !m_view.race_menu_open; }
 private:
-    enum class Command { None, Join, Disconnect, Host, RejoinHost, StopHost, SetRules };
-    struct Request {
-        Command command{Command::None};
-        std::string address;
-        int port{7777};
-        uint8_t rules{RunwayProtocol::DefaultRules};
-    };
-    struct Snapshot {
-        NetworkManager::State state{NetworkManager::State::Disconnected};
-        uint32_t player_id{}, players{}, visible{}, ping{}, host_id{};
-        bool hosting{false};
-        bool faulted{false};
-        bool deleter_enabled{true}, timer_enabled{true}, car_bumps_enabled{false};
-        std::string endpoint, error, level, server_level, game_status{"Waiting for the game tick."}, name_source;
-        std::string player_name;
-    };
-    void enqueue(Command command, uint8_t rules = RunwayProtocol::DefaultRules);
+    struct CatalogMap { std::string id, revision, name, json; };
+    void enter(NetworkManager& network);
+    void leave(NetworkManager& network);
+    void finish_leave();
+    void action(NetworkManager& network, const NativeMenu::Action& action);
+    void response(NetworkManager& network, const PlatformClient::Response& response);
+    void refresh();
+    void prepare_content(NetworkManager& network, const std::string& manifest);
+    bool send(const std::string& tag, const std::string& method, const std::string& path, const std::string& body = {});
     void refresh_display_name(NetworkManager& network, bool force = false);
-    bool start_server(int port);
-    void stop_server();
     std::wstring mod_directory() const;
-    std::mutex m_mutex;
-    Request m_request;
-    Snapshot m_snapshot;
-    char m_address[64]{"127.0.0.1"};
-    int m_port{7777};
-    int m_host_port{7777};
-    std::string m_form_error, m_host_error, m_endpoint;
+    NativeMenu m_native;
+    NativeMenu::View m_view;
+    PlatformClient m_platform;
+    RunwayMP::SteamIdentity m_identity;
+    ContentCache m_content;
+    uint64_t m_content_generation{};
+    std::string m_prepared_manifest;
+    NetworkManager::ApprovedMapMetadata m_approved_metadata;
+    std::map<std::string, CatalogMap> m_catalog;
+    std::string m_player_id, m_room_id, m_worker_id, m_room_name;
+    std::string m_selected_map, m_game_status;
+    bool m_authenticated{}, m_auth_sent{}, m_leaving{}, m_faulted{}, m_queued{}, m_mutating{};
+    std::chrono::steady_clock::time_point m_next_poll{}, m_leave_deadline{}, m_auth_deadline{};
     // Only touched from update(), which runs on Unreal's game thread.
     std::string m_display_name;
     std::string m_display_name_source{"Player ID"};
     std::string m_last_sent_display_name;
     uint32_t m_last_name_player_id{};
     std::chrono::steady_clock::time_point m_last_name_lookup{};
-    HANDLE m_server_process{nullptr};
-    HANDLE m_server_job{nullptr};
 };

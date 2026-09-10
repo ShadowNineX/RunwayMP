@@ -10,7 +10,7 @@ import (
 
 const (
 	protocolMagic   uint32 = 0x504D5752
-	protocolVersion byte   = 7
+	protocolVersion byte   = 8
 
 	packetWelcome          byte = 1
 	packetPlayerJoined     byte = 2
@@ -26,12 +26,28 @@ const (
 	packetPlayerAppearance byte = 12
 	packetCarBump          byte = 13
 	packetLevelClock       byte = 14
+	packetAuthenticate     byte = 15
+	packetMatchState       byte = 16
+	packetSpawnGrant       byte = 17
+	packetPlayerLifecycle  byte = 18
+	packetReady            byte = 19
+	packetRetry            byte = 20
+	packetFinish           byte = 21
+	packetDeath            byte = 22
+	packetTimePing         byte = 23
+	packetTimePong         byte = 24
 
 	headerSize                      = 8
 	welcomePacketSize               = 16
 	playerEventSize                 = 16
-	clientTransformSize             = 132
-	serverTransformSize             = 136
+	clientTransformSize             = 140
+	serverTransformSize             = 144
+	authenticatePacketSize          = 520
+	matchStatePacketSize            = 112
+	spawnGrantPacketSize            = 64
+	playerLifecyclePacketSize       = 24
+	matchActionPacketSize           = 20
+	timeSyncPacketSize              = 24
 	mapSelectPacketSize             = 76
 	sessionPacketSize               = 88
 	setRulesPacketSize              = 12
@@ -51,17 +67,47 @@ const (
 	maxLocalPositionCM              = 100000000.0
 	maxAbsolutePositionCM           = 2200000000.0
 	maxAngleDegrees                 = 360000.0
+	// The game still simulates a driver's local vehicle, so this is deliberately
+	// a generous admission envelope rather than a physics replacement. The
+	// server uses it to prevent obviously forged teleports from becoming shared
+	// state while allowing normal speed, packet jitter and short corrections.
+	maxAcceptedSpeedCMPS             = 75000.0
+	maxTransformValidationGapSeconds = 0.5
+	maxProgressJump                  = 0.4
+	transformBurstCM                 = 4250.0
+	maxProgressPerSecond             = 1.0
 )
 
 type clientTransform struct {
-	Sequence  uint32
-	MapEpoch  uint32
-	Origin    [3]int32
-	Pos       [3]float32
-	Rot       [3]float32
-	Progress  float32
-	Animation vehicleAnimation
+	Sequence        uint32
+	MapEpoch        uint32
+	Origin          [3]int32
+	Pos             [3]float32
+	Rot             [3]float32
+	Progress        float32
+	Animation       vehicleAnimation
+	RoundID         uint32
+	SpawnGeneration uint32
 }
+
+type matchPhase byte
+
+const (
+	matchWaiting matchPhase = iota
+	matchPreparing
+	matchLoading
+	matchStaging
+	matchCountdown
+	matchRacing
+	matchResults
+)
+
+const (
+	lifecycleReady        byte = 1
+	lifecycleDisconnected byte = 2
+	lifecycleEliminated   byte = 3
+	lifecycleFinished     byte = 4
+)
 
 type vehicleAnimation struct {
 	WheelZ      [5]float32
@@ -273,6 +319,8 @@ func decodeClientTransform(data []byte) (clientTransform, error) {
 		return clientTransform{}, errors.New("invalid progress")
 	}
 	packet.Animation = decodeVehicleAnimation(data[56:132])
+	packet.RoundID = binary.LittleEndian.Uint32(data[132:136])
+	packet.SpawnGeneration = binary.LittleEndian.Uint32(data[136:140])
 	if !validVehicleAnimation(packet.Animation) {
 		return clientTransform{}, errors.New("invalid vehicle animation")
 	}
@@ -398,7 +446,101 @@ func encodeServerTransform(playerID uint32, packet clientTransform) []byte {
 	}
 	binary.LittleEndian.PutUint32(data[56:60], math.Float32bits(packet.Progress))
 	encodeVehicleAnimation(data[60:136], packet.Animation)
+	binary.LittleEndian.PutUint32(data[136:140], packet.RoundID)
+	binary.LittleEndian.PutUint32(data[140:144], packet.SpawnGeneration)
 	return data
+}
+
+func encodeAuthenticate(token string) []byte {
+	data := make([]byte, authenticatePacketSize)
+	putHeader(data, packetAuthenticate)
+	if len(token) > 508 {
+		return nil
+	}
+	binary.LittleEndian.PutUint16(data[8:10], uint16(len(token)))
+	copy(data[12:], token)
+	return data
+}
+
+func decodeAuthenticate(data []byte) (string, error) {
+	if !validHeader(data, packetAuthenticate, authenticatePacketSize) {
+		return "", errors.New("invalid authenticate packet")
+	}
+	n := int(binary.LittleEndian.Uint16(data[8:10]))
+	if n == 0 || n > 508 || data[10] != 0 || data[11] != 0 {
+		return "", errors.New("invalid admission token")
+	}
+	for _, b := range data[12+n:] {
+		if b != 0 {
+			return "", errors.New("invalid admission token padding")
+		}
+	}
+	return string(data[12 : 12+n]), nil
+}
+
+func encodeMatchState(phase matchPhase, roundID, mapEpoch uint32, deadlineMS, raceStartMS uint64, mapID string, mode byte) []byte {
+	data := make([]byte, matchStatePacketSize)
+	putHeader(data, packetMatchState)
+	data[8] = byte(phase)
+	data[9] = mode
+	data[10] = byte(len(mapID))
+	binary.LittleEndian.PutUint32(data[12:16], roundID)
+	binary.LittleEndian.PutUint32(data[16:20], mapEpoch)
+	binary.LittleEndian.PutUint64(data[24:32], deadlineMS)
+	copy(data[32:96], mapID)
+	binary.LittleEndian.PutUint64(data[96:104], raceStartMS)
+	return data
+}
+func encodeTimePong(clientMS, serverMS uint64) []byte {
+	data := make([]byte, timeSyncPacketSize)
+	putHeader(data, packetTimePong)
+	binary.LittleEndian.PutUint64(data[8:16], clientMS)
+	binary.LittleEndian.PutUint64(data[16:24], serverMS)
+	return data
+}
+func decodeTimePing(data []byte) (uint64, error) {
+	if !validHeader(data, packetTimePing, timeSyncPacketSize) {
+		return 0, errors.New("invalid time ping")
+	}
+	if binary.LittleEndian.Uint64(data[16:24]) != 0 {
+		return 0, errors.New("invalid time ping padding")
+	}
+	return binary.LittleEndian.Uint64(data[8:16]), nil
+}
+
+func encodeSpawnGrant(playerID, roundID, generation, mapEpoch uint32, pose clientTransform) []byte {
+	data := make([]byte, spawnGrantPacketSize)
+	putHeader(data, packetSpawnGrant)
+	binary.LittleEndian.PutUint32(data[8:12], playerID)
+	binary.LittleEndian.PutUint32(data[12:16], roundID)
+	binary.LittleEndian.PutUint32(data[16:20], generation)
+	binary.LittleEndian.PutUint32(data[20:24], mapEpoch)
+	for i := range 3 {
+		binary.LittleEndian.PutUint32(data[24+i*4:28+i*4], uint32(pose.Origin[i]))
+		binary.LittleEndian.PutUint32(data[36+i*4:40+i*4], math.Float32bits(pose.Pos[i]))
+		binary.LittleEndian.PutUint32(data[48+i*4:52+i*4], math.Float32bits(pose.Rot[i]))
+	}
+	return data
+}
+
+func encodeLifecycle(playerID, roundID, generation uint32, event byte) []byte {
+	data := make([]byte, playerLifecyclePacketSize)
+	putHeader(data, packetPlayerLifecycle)
+	binary.LittleEndian.PutUint32(data[8:12], playerID)
+	binary.LittleEndian.PutUint32(data[12:16], roundID)
+	binary.LittleEndian.PutUint32(data[16:20], generation)
+	data[20] = event
+	return data
+}
+
+func decodeMatchAction(data []byte, typ byte) (uint32, uint32, error) {
+	if !validHeader(data, typ, matchActionPacketSize) {
+		return 0, 0, errors.New("invalid match action")
+	}
+	if binary.LittleEndian.Uint32(data[16:20]) != 0 {
+		return 0, 0, errors.New("invalid match action padding")
+	}
+	return binary.LittleEndian.Uint32(data[8:12]), binary.LittleEndian.Uint32(data[12:16]), nil
 }
 
 func sequenceIsNewer(sequence, previous uint32) bool {

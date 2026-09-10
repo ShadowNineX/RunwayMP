@@ -13,6 +13,12 @@ func main() {
 }
 
 func runServer(config ServerConfig) error {
+	if config.Role == "master" {
+		return runMaster(config)
+	}
+	if config.Role == "worker" {
+		return runWorker(config)
+	}
 	state := newServerState(config.rules())
 	enetServer, err := newENetServer(config, state)
 	if err != nil {

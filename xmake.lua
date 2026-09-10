@@ -48,8 +48,8 @@ target("UE4SS")
 -- RunwayMP Mod Target
 target("RunwayMP")
     add_rules("ue4ss.mod")
-    add_packages("enet")
-    add_links("ws2_32", "winmm")
+    add_packages("enet", "glaze")
+    add_links("ws2_32", "winmm", "winhttp", "bcrypt")
 
     add_includedirs("src")
     add_includedirs("SDK/Runway-CXX-Headers")
@@ -71,8 +71,12 @@ target("RunwayMP")
     add_files(
         "src/dllmain.cpp",
         "src/Network/NetworkManager.cpp",
+        "src/Network/PlatformClient.cpp",
+        "src/Network/ContentCache.cpp",
+        "src/Network/SteamIdentity.cpp",
         "src/Mod/RunwayMod.cpp",
         "src/Mod/UI/MenuManager.cpp",
+        "src/Mod/UI/NativeMenu.cpp",
         "src/Mod/Game/EntityManager.cpp",
         "src/Mod/Game/VehicleVisuals.cpp",
         "src/Mod/Game/VehicleCollision.cpp",
@@ -112,3 +116,29 @@ target("RemoteMotionTests")
     set_languages("cxx23")
     add_includedirs("src")
     add_files("tests/remote_motion.cpp")
+
+-- Operator-only helper. It dynamically loads a separately provisioned Steam
+-- runtime and is deliberately excluded from the client mod/package.
+target("SteamAuthHelper")
+    set_kind("binary")
+    set_default(false)
+    set_languages("cxx23")
+    add_packages("glaze")
+    add_files("tools/steam-auth/main.cpp")
+
+target("PlatformClientTests")
+    set_kind("binary")
+    set_default(false)
+    set_languages("cxx23")
+    add_includedirs("src")
+    add_files("tests/platform_client.cpp", "src/Network/PlatformClient.cpp")
+    add_links("winhttp")
+
+target("ContentCacheTests")
+    set_kind("binary")
+    set_default(false)
+    set_languages("cxx23")
+    add_includedirs("src")
+    add_packages("glaze")
+    add_files("tests/content_cache.cpp", "src/Network/ContentCache.cpp")
+    add_links("winhttp", "bcrypt")
