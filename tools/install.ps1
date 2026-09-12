@@ -17,6 +17,10 @@ $sources = @{
     'Mods\RunwayMP\dlls\main.dll' = 'dist\client\Mods\RunwayMP\dlls\main.dll'
     'Mods\RunwayMP\client.json' = 'dist\client\Mods\RunwayMP\client.json'
 }
+# client.json belongs to the operator. Package defaults only seed new installs.
+if (Test-Path -LiteralPath (Join-Path $gameRoot 'Mods\RunwayMP\client.json')) {
+    $sources.Remove('Mods\RunwayMP\client.json')
+}
 foreach ($relative in $sources.Keys) {
     if (!(Test-Path -LiteralPath (Join-Path $projectRoot $sources[$relative]))) {
         throw "Missing package file: $($sources[$relative]). Run tools/package.ps1 first."

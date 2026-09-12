@@ -20,7 +20,7 @@ Requires the existing xmake/MSVC/RE-UE4SS/ENet toolchain. Go is needed to build 
 ./tools/install.ps1
 ```
 
-The distributable tree is `dist/client/Mods/RunwayMP`. It contains the client DLLs, enabled marker and `client.json`; it does not include a Go server or Steam verifier helper. Existing installation files are backed up by the installer. Fully restart Neodash after updates; do not hot-reload the DLL during gameplay.
+The distributable tree is `dist/client/Mods/RunwayMP`. It contains the client DLLs, enabled marker and `client.json`; it does not include a Go server or Steam verifier helper. Replaced installation files are backed up by the installer. Existing `client.json` is preserved; the package default only seeds a new installation. Fully restart Neodash after updates; do not hot-reload the DLL during gameplay.
 
 Provision `client.json` with the operated HTTPS master URL. The checked-in configuration deliberately leaves it blank. `allow_loopback_http` is only for explicitly configured local development. Never ship private keys, Steam server credentials or operator binaries in the client package.
 
@@ -39,11 +39,11 @@ The helper loads only the Steam runtime explicitly named by `RUNWAYMP_STEAM_API_
 
 Catalog revisions supply immutable identity, content hash, approved source and size limit, supported modes and trusted start/finish bounds. They must come from operator review and actual game integration evidence. The repository deliberately does not invent verified map coordinates or hashes.
 
-For a local operator test, use `./tools/platform-local.ps1 -Start -CatalogPath <approved-catalog.json>`. The launcher builds the operator, probes the configured Steam game-server runtime and writes a loopback client configuration under `dist/platform-local`. Use `-Status` or `-Stop` to inspect or stop only its owned process. Copy the generated client configuration into the installed mod explicitly. Diagnostic draft catalogs are not approved for racing. Launch Neodash through Steam to provide a live client session. Authentication logs contain bounded diagnostic categories, never ticket contents; the single native verifier returns a busy response when already in use.
+For a local operator test, use `./tools/platform-local.ps1 -Start -CatalogPath <approved-catalog.json>`. The launcher builds the operator, probes the configured Steam game-server runtime and writes a loopback client configuration under `dist/platform-local`. Use `-Status` or `-Stop` to inspect or stop only its owned process. Diagnostic draft catalogs are not approved for racing. Launch Neodash through Steam to provide a live client session. Authentication logs contain bounded diagnostic categories, never ticket contents; the single native verifier returns a busy response when already in use.
 
-## Existing CustomServer repair
+`task dev INSTANCES=2` requires PowerShell 7 (`pwsh`). It deploys the client, reuses a verified running local platform (or starts one with the saved local settings), and writes its loopback URL into the installed `client.json` before launching the games. Use the native Multiplayer menu. First setup without a running platform or saved settings requires `task dev INSTANCES=2 CATALOG="C:\path\approved-catalog.json"`. An existing platform stays running after the games close; a platform started by this dev session is stopped. `task dev-stop` stops only the service owned by that dev session. Dev config changes are backed up and preserve unrelated settings. The legacy relay is no longer used by this task.
 
-`CustomServer` redirects the base game's online API and is separate from the RunwayMP lobby service. The optional repair in `tools/custom-server` handles an online manager that already exists when Lua loads and redirects native requests before dispatch, preserving their path and query. It retains the existing `https://neodash-api.qubiplex.com/` endpoint. With Neodash closed, run `./tools/custom-server/install.ps1` to back up and replace only that mod's script. The installer refuses a different configured endpoint. This repair is not included in the standard client package; it does not establish the remote service's availability.
+For a configuration/readiness check without launching games, run `pwsh -File tools/dev.ps1 -NoLaunch`. A service started by this check is stopped on completion; an existing service remains running. `pwsh -File tests/dev_setup.ps1` exercises configuration preservation and service reuse against a running local platform using temporary game-directory fixtures.
 
 ## Validation
 
@@ -62,7 +62,6 @@ xmake run ContentCacheTests
 xmake run RemoteMotionTests
 xmake build SteamIdentityTests
 xmake run SteamIdentityTests
-lua tests/custom_server.lua
 git diff --check
 ```
 

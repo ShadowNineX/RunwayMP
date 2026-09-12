@@ -131,9 +131,3 @@ Windows opened a firewall prompt for the local worker executable after room
 creation. The user was away and computer-use cannot operate security dialogs,
 so live checks paused there. The running catalog is explicitly a diagnostic
 draft: its zero start/finish coordinates are not approved for racing.
-
-The optional CustomServer repair was installed after closing Neodash. On the
-next Steam launch, both native HTTP hooks registered and the log confirmed
-`Existing onlineManager configured.` The user then confirmed online access
-and supplied a screenshot of the populated Hall of Fame leaderboard. This
-verifies the base game's online service restoration, not RunwayMP room auth.

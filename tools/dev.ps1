@@ -1,141 +1,134 @@
+#requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateRange(1, 16)]
-    [int]$Instances = 1,
+    [ValidateRange(1, 16)][int]$Instances = 1,
     [switch]$Stop,
     [switch]$NoLaunch,
-    [string]$ServerConfigPath
+    [string]$CatalogPath,
+    [string]$GameDirectory = 'G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64'
 )
-
 $ErrorActionPreference = 'Stop'
-
 $projectRoot = Split-Path $PSScriptRoot -Parent
-$gameRoot = 'G:\SteamLibrary\steamapps\common\Neodash'
-$gameBinaryDirectory = Join-Path $gameRoot 'Runway\Binaries\Win64'
+$gameBinaryDirectory = [IO.Path]::GetFullPath($GameDirectory)
+$gameRoot = [IO.Path]::GetFullPath((Join-Path $gameBinaryDirectory '..\..\..'))
 $gameLauncher = Join-Path $gameRoot 'Runway.exe'
-$serverDirectory = Join-Path $projectRoot 'server'
-$serverExecutable = Join-Path $serverDirectory 'runwaymp-dev.exe'
-$serverConfig = if ([string]::IsNullOrWhiteSpace($ServerConfigPath)) {
-    Join-Path $serverDirectory 'server.cfg'
-} else {
-    [IO.Path]::GetFullPath($ServerConfigPath)
-}
 $stateDirectory = Join-Path $projectRoot 'dist\dev'
 $stateFile = Join-Path $stateDirectory 'local-server.json'
+$settingsFile = Join-Path $stateDirectory 'platform-settings.json'
+$platformStateFile = Join-Path $projectRoot 'dist\platform-local\master-state.json'
+$platformScript = Join-Path $PSScriptRoot 'platform-local.ps1'
 
-function Get-ConfigValue([string]$Name, [string]$Default) {
-    if (!(Test-Path -LiteralPath $serverConfig)) { return $Default }
-    foreach ($line in Get-Content -LiteralPath $serverConfig) {
-        if ($line -match ('^\s*' + [regex]::Escape($Name) + '\s*=\s*"?([^"#\s]+)"?\s*(?:#.*)?$')) {
-            return $Matches[1]
+function Read-State([string]$Path) {
+    if (Test-Path -LiteralPath $Path) { return Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
+    return $null
+}
+function Get-OwnedProcess($State) {
+    if (!$State) { return $null }
+    $process = Get-Process -Id $State.process_id -ErrorAction SilentlyContinue
+    if (!$process) { return $null }
+    try {
+        $started = ([datetime]$State.process_started_utc).ToUniversalTime()
+        if ($process.Path -eq $State.executable -and $process.StartTime.ToUniversalTime().Ticks -eq $started.Ticks) {
+            return $process
         }
-    }
-    return $Default
+    } catch { }
+    return $null
 }
-
-function Test-OwnedProcess($Process, $State) {
-    if (!$Process -or !$State) { return $false }
-    try {
-        return $Process.Path -eq $State.executable -and
-            $Process.StartTime.ToUniversalTime().ToString('o') -eq $State.process_started_utc
-    } catch {
-        return $false
-    }
-}
-
 function Stop-OwnedServer {
-    if (!(Test-Path -LiteralPath $stateFile)) {
-        Write-Host 'No task dev local-server state file found; no server was stopped.'
-        return
-    }
-
-    $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
-    $process = Get-Process -Id $state.process_id -ErrorAction SilentlyContinue
-    if (Test-OwnedProcess $process $state) {
-        Stop-Process -Id $process.Id
-        Write-Host "Stopped task dev relay process $($process.Id)."
-    } else {
-        Write-Host 'The recorded relay is no longer running; no process was stopped.'
-    }
-    Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
-}
-
-if ($Stop) {
-    Stop-OwnedServer
-    return
-}
-
-foreach ($path in @($gameLauncher, $serverConfig)) {
-    if (!(Test-Path -LiteralPath $path)) { throw "Required dev file is missing: $path. Run tools/install.ps1 first." }
-}
-if (!(Test-Path -LiteralPath $serverExecutable)) {
-    $previousLocation = Get-Location
-    try {
-        Set-Location $serverDirectory
-        & go build -o $serverExecutable .
-        if ($LASTEXITCODE -ne 0) { throw 'Local development relay build failed.' }
-    } finally { Set-Location $previousLocation }
-}
-
-if (Test-Path -LiteralPath $stateFile) {
-    $existing = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
-    $existingProcess = Get-Process -Id $existing.process_id -ErrorAction SilentlyContinue
-    if (Test-OwnedProcess $existingProcess $existing) {
-        throw "A task dev relay is already recorded (PID $($existing.process_id)). Use 'task dev-stop' or stop that test first."
-    }
+    $state = Read-State $stateFile
+    if (!$state) { Write-Host 'No task dev service is recorded; no process was stopped.'; return }
+    # Old dev records represented owned relays and have no owns_platform field.
+    if ($state.owns_platform -ne $false) {
+        $process = Get-OwnedProcess $state
+        if ($process) {
+            Stop-Process -Id $process.Id
+            $platform = Read-State $platformStateFile
+            if ($platform -and $platform.process_id -eq $state.process_id -and
+                $platform.process_started_utc -eq $state.process_started_utc) {
+                Remove-Item -LiteralPath $platformStateFile -Force
+            }
+            Write-Host "Stopped task dev service PID $($process.Id)."
+        }
+    } else { Write-Host 'The existing local platform was reused and remains running.' }
     Remove-Item -LiteralPath $stateFile -Force
 }
+if ($Stop) { Stop-OwnedServer; return }
 
-$enetPort = [int](Get-ConfigValue 'enet_port' '7777')
-$httpAddress = Get-ConfigValue 'http_address' ':3000'
-$httpPort = [int]($httpAddress -replace '^.*:', '')
-if ($enetPort -lt 1 -or $enetPort -gt 65535 -or $httpPort -lt 1 -or $httpPort -gt 65535) {
-    throw "Invalid ports in $serverConfig."
+if (!(Test-Path -LiteralPath (Join-Path $gameBinaryDirectory 'Runway-Win64-Shipping.exe'))) {
+    throw "GameDirectory does not contain Neodash: $gameBinaryDirectory"
 }
+if (!$NoLaunch -and (Get-Process -Name Runway-Win64-Shipping -ErrorAction SilentlyContinue)) {
+    throw 'Close the existing game instances before starting another task dev session.'
+}
+if (!$NoLaunch -and !(Test-Path -LiteralPath $gameLauncher)) { throw "Missing launcher: $gameLauncher" }
+$existing = Read-State $stateFile
+if (Get-OwnedProcess $existing) { throw 'A task dev session is already recorded. Run task dev-stop before starting another.' }
+if ($existing) { Remove-Item -LiteralPath $stateFile -Force }
 
-$udpListener = Get-NetUDPEndpoint -LocalPort $enetPort -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($udpListener) {
-    throw "UDP port $enetPort is already in use by PID $($udpListener.OwningProcess). task dev will not stop an existing server."
+$platform = Read-State $platformStateFile
+$server = Get-OwnedProcess $platform
+$ownsPlatform = $false
+$settings = Read-State $settingsFile
+if ($server -and $CatalogPath -and (Resolve-Path -LiteralPath $CatalogPath).Path -ne $platform.catalog) {
+    throw 'The running local platform uses another catalog. Stop it explicitly before changing catalogs.'
 }
-$tcpListener = Get-NetTCPConnection -LocalPort $httpPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($tcpListener) {
-    throw "HTTP port $httpPort is already in use by PID $($tcpListener.OwningProcess). task dev will not stop an existing server."
+if (!$server) {
+    if (!$CatalogPath) {
+        $CatalogPath = if ($settings) { $settings.catalog } elseif ($platform) { $platform.catalog } else { $null }
+    }
+    if (!$CatalogPath) { throw 'First local setup needs an approved catalog: task dev INSTANCES=2 CATALOG="C:\path\catalog.json"' }
+    $startOptions = @{Start = $true; CatalogPath = $CatalogPath}
+    $previous = if ($settings) { $settings } else { $platform }
+    if ($previous) {
+        $startOptions.HttpPort = ([uri]$previous.master_url).Port
+        $startOptions.WorkerBasePort = [int]$previous.worker_base_port
+        $startOptions.MaxRooms = [int]$previous.worker_last_port - [int]$previous.worker_base_port + 1
+        $startOptions.SteamApiPath = $previous.steam_api
+    }
+    & $platformScript @startOptions
+    $platform = Read-State $platformStateFile
+    $server = Get-OwnedProcess $platform
+    if (!$server) { throw 'Local platform startup did not produce a verified process.' }
+    $ownsPlatform = $true
 }
 
 New-Item -ItemType Directory -Force -Path $stateDirectory | Out-Null
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$stdoutLog = Join-Path $stateDirectory "server-$stamp.stdout.log"
-$stderrLog = Join-Path $stateDirectory "server-$stamp.stderr.log"
-$serverArguments = "--config=`"$serverConfig`""
-$server = Start-Process -FilePath $serverExecutable -WorkingDirectory $serverDirectory -ArgumentList $serverArguments -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-[pscustomobject]@{
-    process_id = $server.Id
-    executable = $serverExecutable
-    process_started_utc = $server.StartTime.ToUniversalTime().ToString('o')
-    enet_port = $enetPort
-    http_port = $httpPort
-    started_at = (Get-Date).ToString('o')
-} | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding utf8
-
-$serverStarted = $true
 try {
-    $ready = $false
-    foreach ($attempt in 1..40) {
-        Start-Sleep -Milliseconds 250
-        if ($server.HasExited) {
-            $errorText = if (Test-Path -LiteralPath $stderrLog) { Get-Content -LiteralPath $stderrLog -Raw } else { '' }
-            throw "The task dev relay exited before it was ready. $errorText"
-        }
-        try {
-            $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$httpPort/api/status" -TimeoutSec 1
-            if ($response.StatusCode -eq 200) { $ready = $true; break }
-        } catch { }
-    }
-    if (!$ready) { throw "The relay did not answer at http://127.0.0.1:$httpPort/api/status within 10 seconds." }
+    $master = [uri]$platform.master_url
+    if ($master.Scheme -ne 'http' -or $master.Host -ne '127.0.0.1' -or $master.UserInfo -or
+        $master.AbsolutePath -ne '/' -or $master.Query -or $master.Fragment) { throw 'Local platform state has an invalid loopback master URL.' }
+    $catalog = Invoke-RestMethod -Uri "$($platform.master_url)/v1/catalog" -TimeoutSec 5
+    if ($null -eq $catalog.maps) { throw 'The local service did not return a multiplayer catalog.' }
+    [ordered]@{
+        catalog = $platform.catalog; steam_api = $platform.steam_api; master_url = $platform.master_url
+        worker_base_port = $platform.worker_base_port; worker_last_port = $platform.worker_last_port
+    } | ConvertTo-Json | Set-Content -LiteralPath $settingsFile -Encoding utf8NoBOM
+    [ordered]@{
+        process_id = $server.Id; executable = $platform.executable
+        process_started_utc = $platform.process_started_utc; owns_platform = $ownsPlatform
+    } | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding utf8NoBOM
 
-    Write-Host "RunwayMP local relay is ready: UDP $enetPort, status http://127.0.0.1:$httpPort/api/status"
-    Write-Host "Logs: $stdoutLog and $stderrLog"
-    Write-Host 'In every game instance, use Join server with 127.0.0.1 and this UDP port. Do not use Host locally; task dev already owns this relay.'
+    $clientPath = Join-Path $gameBinaryDirectory 'Mods\RunwayMP\client.json'
+    $client = if (Test-Path -LiteralPath $clientPath) {
+        Get-Content -LiteralPath $clientPath -Raw | ConvertFrom-Json -AsHashtable
+    } else { @{} }
+    if ($client -isnot [System.Collections.IDictionary]) { throw 'Installed client.json must contain a JSON object.' }
+    $client.master_url = $platform.master_url
+    $client.allow_loopback_http = $true
+    if (Test-Path -LiteralPath $clientPath) {
+        $backup = Join-Path $projectRoot ('dist\backups\dev-config-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+        New-Item -ItemType Directory -Path $backup -Force | Out-Null
+        Copy-Item -LiteralPath $clientPath -Destination (Join-Path $backup 'client.json')
+    }
+    New-Item -ItemType Directory -Path (Split-Path $clientPath -Parent) -Force | Out-Null
+    $client | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $clientPath -Encoding utf8NoBOM
+    $installed = Get-Content -LiteralPath $clientPath -Raw | ConvertFrom-Json
+    if ($installed.master_url -ne $platform.master_url -or $installed.allow_loopback_http -ne $true) {
+        throw 'Development client configuration verification failed.'
+    }
+    Write-Host "RunwayMP lobby service verified: $($platform.master_url)"
+    Write-Host "Client configured: $clientPath"
+    Write-Host 'Open Multiplayer in Neodash to use lobbies, parties and Quick Play.'
     if ($NoLaunch) { return }
 
     Set-Content -LiteralPath (Join-Path $gameBinaryDirectory 'steam_appid.txt') -Value 1514950
@@ -156,20 +149,22 @@ try {
         if (!$game) { throw "Game instance $index did not produce a new Runway-Win64-Shipping process within 20 seconds." }
         $games += $game
     }
-    Write-Host "Launched $Instances game instance(s). Keep this terminal open; the relay stops after all instances close."
+    Write-Host "Launched $Instances game instance(s). Keep this terminal open; a service started by this task stops after all instances close."
     while ($true) {
-        if ($server.HasExited) { throw 'The task dev relay exited unexpectedly. See the relay logs above.' }
-        if (($games | Where-Object { -not $_.HasExited }).Count -eq 0) { break }
+        if ($server.HasExited) { throw 'The local lobby service exited unexpectedly. Check dist/platform-local logs.' }
+        if (@($games | Where-Object { -not $_.HasExited }).Count -eq 0) { break }
         Start-Sleep -Seconds 1
     }
 } finally {
-    if ($serverStarted) {
-        $runningServer = Get-Process -Id $server.Id -ErrorAction SilentlyContinue
-        if (Test-OwnedProcess $runningServer ([pscustomobject]@{
-            executable = $serverExecutable
-            process_started_utc = $server.StartTime.ToUniversalTime().ToString('o')
-        })) { Stop-Process -Id $server.Id }
-        Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
-        Write-Host 'Stopped the relay started by this task dev session.'
+    if ($ownsPlatform -and (Get-OwnedProcess $platform)) {
+        # Stop only this exact process, even if another launcher replaced its state.
+        Stop-Process -Id $platform.process_id
+        $current = Read-State $platformStateFile
+        if ($current -and $current.process_id -eq $platform.process_id -and
+            $current.process_started_utc -eq $platform.process_started_utc) {
+            Remove-Item -LiteralPath $platformStateFile -Force
+        }
+        Write-Host 'Stopped the local platform started by this task dev session.'
     }
+    Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
 }

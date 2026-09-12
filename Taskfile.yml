@@ -74,14 +74,15 @@ tasks:
       - cmd: 'powershell -NoProfile -Command "Set-Content -Path G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\steam_appid.txt -Value 1514950; 1..{{.INSTANCES}} | ForEach-Object { Start-Process -WorkingDirectory G:\SteamLibrary\steamapps\common\Neodash -FilePath G:\SteamLibrary\steamapps\common\Neodash\Runway.exe -ArgumentList \"-ALLOW_MULTIPLE_INSTANCES -windowed -ResX=1280 -ResY=720\"; Start-Sleep -Seconds 2 }"'
 
   dev:
-    desc: Build and deploy, run a local relay, and launch game instances (e.g., task dev INSTANCES=2). Keep this terminal open while testing.
+    desc: Build and deploy, configure the local lobby service, and launch game instances. Keep this terminal open while testing.
     vars:
       INSTANCES: '{{.INSTANCES | default "1"}}'
+      CATALOG: '{{.CATALOG | default ""}}'
     cmds:
       - task: deploy
-      - cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev.ps1 -Instances {{.INSTANCES}}'
+      - cmd: 'pwsh -NoProfile -ExecutionPolicy Bypass -File tools/dev.ps1 -Instances {{.INSTANCES}} -CatalogPath "{{.CATALOG}}"'
 
   dev-stop:
-    desc: Stop only the local relay started by task dev.
+    desc: Stop only the local service started by task dev.
     cmds:
-      - cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev.ps1 -Stop'
+      - cmd: 'pwsh -NoProfile -ExecutionPolicy Bypass -File tools/dev.ps1 -Stop'
