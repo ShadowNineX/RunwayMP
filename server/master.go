@@ -25,7 +25,13 @@ func runMaster(config ServerConfig) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(config.SteamHelperPath) == "" {
+	if config.LocalDevAuth {
+		host, _, splitErr := net.SplitHostPort(config.HTTPAddress)
+		if splitErr != nil || (host != "127.0.0.1" && host != "::1" && host != "localhost") || config.TLSCertPath != "" || config.TLSKeyPath != "" {
+			return errors.New("local development authentication requires loopback HTTP without TLS")
+		}
+	}
+	if !config.LocalDevAuth && strings.TrimSpace(config.SteamHelperPath) == "" {
 		return errors.New("master requires --steam-helper; public authentication fails closed without it")
 	}
 	pool, err := newWorkerPool(config, key)
@@ -33,7 +39,11 @@ func runMaster(config ServerConfig) error {
 		return err
 	}
 	defer pool.Close()
-	control := platform.New(platform.Config{Region: "eu", MaxRooms: config.MaxRooms, Catalog: catalog, Verifier: steamauth.NativeHelperVerifier{HelperPath: config.SteamHelperPath}, Workers: pool, AdmissionKey: key, MaxConcurrentAuth: 1})
+	var verifier platform.Verifier = steamauth.NativeHelperVerifier{HelperPath: config.SteamHelperPath}
+	if config.LocalDevAuth {
+		verifier = steamauth.LocalDevVerifier{}
+	}
+	control := platform.New(platform.Config{Region: "eu", MaxRooms: config.MaxRooms, Catalog: catalog, Verifier: verifier, Workers: pool, AdmissionKey: key, MaxConcurrentAuth: 8})
 	pool.setPlatform(control)
 	server := &http.Server{Addr: config.HTTPAddress, Handler: control.Handler(), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
 	go func() {

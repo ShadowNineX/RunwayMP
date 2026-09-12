@@ -55,6 +55,21 @@ func TestCarBumpsDefaultDisabledAndCLIOverride(t *testing.T) {
 	}
 }
 
+func TestLocalDevAuthCLIOverride(t *testing.T) {
+	var received ServerConfig
+	command := newRootCommand(func(config ServerConfig) error {
+		received = config
+		return nil
+	})
+	command.SetArgs([]string{"--config", "", "--local-dev-auth"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("execute command: %v", err)
+	}
+	if !received.LocalDevAuth {
+		t.Fatalf("local development auth flag was not applied: %+v", received)
+	}
+}
+
 func TestCobraRejectsInvalidConfigBeforeStartingServer(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "server.cfg")
 	if err := os.WriteFile(configPath, []byte("max_players = 1\n"), 0o600); err != nil {

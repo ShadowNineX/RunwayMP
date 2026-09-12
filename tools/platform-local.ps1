@@ -6,6 +6,8 @@ param(
     [string]$SteamApiPath,
     [Parameter(Mandatory, ParameterSetName = 'Start')]
     [switch]$Start,
+    [Parameter(ParameterSetName = 'Start')]
+    [switch]$LocalDevAuth,
     [Parameter(Mandatory, ParameterSetName = 'Stop')]
     [switch]$Stop,
     [Parameter(ParameterSetName = 'Status')]
@@ -181,7 +183,7 @@ if ($null -ne $existing) {
     Remove-Item -LiteralPath $stateFile -Force
 }
 
-$steamApi = Find-SteamApi $SteamApiPath
+$steamApi = if ($LocalDevAuth) { '' } else { Find-SteamApi $SteamApiPath }
 Test-AvailableTcpPort $HttpPort
 foreach ($port in $WorkerBasePort..($WorkerBasePort + $MaxRooms - 1)) { Test-AvailableUdpPort $port }
 
@@ -201,15 +203,17 @@ try {
     }
 } finally { Pop-Location }
 
-Push-Location $projectRoot
-try {
-    & xmake build SteamAuthHelper
-    if ($LASTEXITCODE -ne 0) { throw 'SteamAuthHelper build failed.' }
-} finally { Pop-Location }
-Copy-Item -LiteralPath (Find-BuiltHelper) -Destination $helperPath -Force
+if (!$LocalDevAuth) {
+    Push-Location $projectRoot
+    try {
+        & xmake build SteamAuthHelper
+        if ($LASTEXITCODE -ne 0) { throw 'SteamAuthHelper build failed.' }
+    } finally { Pop-Location }
+    Copy-Item -LiteralPath (Find-BuiltHelper) -Destination $helperPath -Force
+}
 
 $masterUrl = "http://127.0.0.1:$HttpPort"
-@{ master_url = $masterUrl; allow_loopback_http = $true } |
+@{ master_url = $masterUrl; allow_loopback_http = $true; local_dev_auth = [bool]$LocalDevAuth } |
     ConvertTo-Json | Set-Content -LiteralPath $clientConfigPath -Encoding utf8
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -225,13 +229,16 @@ $arguments = @(
     '--worker-base-port', "$WorkerBasePort",
     '--max-rooms', "$MaxRooms"
 )
+if ($LocalDevAuth) { $arguments += '--local-dev-auth' }
 
 $previousSteamApi = $env:RUNWAYMP_STEAM_API_DLL
-$env:RUNWAYMP_STEAM_API_DLL = $steamApi
 try {
-    $probe = (& $helperPath '--probe-login' 2>&1 | Out-String)
-    if ($LASTEXITCODE -ne 0 -or $probe -notmatch '"runtime_ready"\s*:\s*true' -or $probe -notmatch '"logged_on"\s*:\s*true') {
-        throw "SteamAuthHelper probe failed. $probe"
+    if (!$LocalDevAuth) {
+        $env:RUNWAYMP_STEAM_API_DLL = $steamApi
+        $probe = (& $helperPath '--probe-login' 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $probe -notmatch '"runtime_ready"\s*:\s*true' -or $probe -notmatch '"logged_on"\s*:\s*true') {
+            throw "SteamAuthHelper probe failed. $probe"
+        }
     }
     $master = Start-Process -FilePath $operatorPath -WorkingDirectory $stateDirectory -ArgumentList $arguments -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
 } finally {
@@ -248,6 +255,7 @@ $state = [ordered]@{
     worker_last_port = $WorkerBasePort + $MaxRooms - 1
     catalog = $catalog
     steam_api = $steamApi
+    local_dev_auth = [bool]$LocalDevAuth
     stdout_log = $stdoutLog
     stderr_log = $stderrLog
     client_config = $clientConfigPath

@@ -5,6 +5,7 @@
 #include <array>
 #include <charconv>
 #include <limits>
+#include <algorithm>
 
 namespace RunwayMP {
 namespace {
@@ -63,6 +64,14 @@ bool load_api() {
         !load(module, resolved.unregister_callback, "SteamAPI_UnregisterCallback")) return false;
     value = resolved;
     return true;
+}
+
+bool valid_local_dev_id(const std::string& value) {
+    return value.size() >= 7 && value.size() <= 32 && value.starts_with("local-") &&
+        std::all_of(value.begin() + 6, value.end(), [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '_' || c == '-';
+        });
 }
 
 } // namespace
@@ -138,6 +147,26 @@ bool SteamIdentity::begin() {
     }
     m_ticket.resize(ticket_size);
     m_state = State::Pending;
+    return true;
+}
+
+bool SteamIdentity::begin_local_dev(std::string player_id) {
+    if (m_owner_thread != 0 && !on_owner_thread()) return false;
+    m_owner_thread = GetCurrentThreadId();
+    release_steam_resources();
+    m_error.clear();
+    m_steam_id.clear();
+    if (!valid_local_dev_id(player_id)) {
+        m_error = "The local development identity is invalid";
+        m_state = State::Failed;
+        return false;
+    }
+    m_steam_id = std::move(player_id);
+    static uint32_t local_dev_sequence{};
+    const auto proof = std::string{"runwaymp-local:"} + m_steam_id + ":" +
+        std::to_string(GetTickCount64()) + ":" + std::to_string(++local_dev_sequence);
+    m_ticket.assign(proof.begin(), proof.end());
+    m_state = State::Ready;
     return true;
 }
 

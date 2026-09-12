@@ -77,7 +77,7 @@ if (!$server) {
         $CatalogPath = if ($settings) { $settings.catalog } elseif ($platform) { $platform.catalog } else { $null }
     }
     if (!$CatalogPath) { throw 'First local setup needs an approved catalog: task dev INSTANCES=2 CATALOG="C:\path\catalog.json"' }
-    $startOptions = @{Start = $true; CatalogPath = $CatalogPath}
+    $startOptions = @{Start = $true; LocalDevAuth = $true; CatalogPath = $CatalogPath}
     $previous = if ($settings) { $settings } else { $platform }
     if ($previous) {
         $startOptions.HttpPort = ([uri]$previous.master_url).Port
@@ -90,6 +90,10 @@ if (!$server) {
     $server = Get-OwnedProcess $platform
     if (!$server) { throw 'Local platform startup did not produce a verified process.' }
     $ownsPlatform = $true
+}
+
+if (!$NoLaunch -and !$platform.local_dev_auth) {
+    throw 'Two-instance dev testing needs the loopback local-dev platform. Stop the existing local platform and rerun task dev.'
 }
 
 New-Item -ItemType Directory -Force -Path $stateDirectory | Out-Null
@@ -115,6 +119,7 @@ try {
     if ($client -isnot [System.Collections.IDictionary]) { throw 'Installed client.json must contain a JSON object.' }
     $client.master_url = $platform.master_url
     $client.allow_loopback_http = $true
+    $client.local_dev_auth = [bool]$platform.local_dev_auth
     if (Test-Path -LiteralPath $clientPath) {
         $backup = Join-Path $projectRoot ('dist\backups\dev-config-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
         New-Item -ItemType Directory -Path $backup -Force | Out-Null

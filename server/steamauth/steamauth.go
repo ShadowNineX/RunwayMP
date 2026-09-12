@@ -7,6 +7,7 @@ package steamauth
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -60,6 +61,53 @@ type NativeHelperVerifier struct {
 	// appropriate Steamworks game-server runtime. It receives one JSON object
 	// on stdin and writes one JSON object on stdout; tickets never enter argv.
 	HelperPath string
+}
+
+// LocalDevVerifier is intentionally a separate verifier. It accepts only the
+// synthetic proof emitted by the loopback-only development client, so the
+// production master cannot accidentally enable guest authentication by
+// changing a client setting.
+type LocalDevVerifier struct{}
+
+func (LocalDevVerifier) Verify(ctx context.Context, ticket []byte, claimedPlayerID string) (string, error) {
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	default:
+	}
+	if !validLocalDevID(claimedPlayerID) {
+		return "", errors.New("invalid local development identity")
+	}
+	prefix := []byte("runwaymp-local:" + claimedPlayerID + ":")
+	if len(ticket) <= len(prefix) || len(ticket) > 128 || subtle.ConstantTimeCompare(ticket[:len(prefix)], prefix) != 1 || !validLocalDevNonce(ticket[len(prefix):]) {
+		return "", errors.New("invalid local development proof")
+	}
+	return claimedPlayerID, nil
+}
+
+func validLocalDevNonce(value []byte) bool {
+	if len(value) == 0 {
+		return false
+	}
+	for _, character := range value {
+		if !((character >= '0' && character <= '9') || character == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+func validLocalDevID(value string) bool {
+	if len(value) < 7 || len(value) > 32 || !strings.HasPrefix(value, "local-") {
+		return false
+	}
+	for _, character := range value[6:] {
+		if !((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') || character == '_' || character == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // Steam game-server initialization owns the configured ports, so isolated helper

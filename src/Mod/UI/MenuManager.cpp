@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <random>
 #include <string_view>
+#include <windows.h>
 
 namespace {
 void ModuleAnchor() {}
@@ -197,6 +198,9 @@ std::string seconds_text(double value) {
     out << std::fixed << std::setprecision(1) << (std::max)(0.0, value);
     return out.str();
 }
+std::string local_dev_identity() {
+    return "local-" + std::to_string(GetCurrentProcessId());
+}
 }
 
 MenuManager::MenuManager() : m_content(std::filesystem::path(mod_directory())) {}
@@ -239,9 +243,16 @@ void MenuManager::enter(NetworkManager& network) {
     }
     if (!m_platform.open(text(configuration, "master_url"), boolean(configuration, "allow_loopback_http"), m_view.error)) return;
     refresh_display_name(network, true);
-    if (!m_identity.begin()) { m_view.error = m_identity.error(); return; }
+    const bool local_dev_auth = boolean(configuration, "local_dev_auth") &&
+        boolean(configuration, "allow_loopback_http");
+    if (local_dev_auth) {
+        if (!m_identity.begin_local_dev(local_dev_identity())) { m_view.error = m_identity.error(); return; }
+    } else if (!m_identity.begin()) {
+        m_view.error = m_identity.error();
+        return;
+    }
     m_auth_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    m_view.status = "Verifying your existing Steam session…";
+    m_view.status = local_dev_auth ? "Creating a local test session…" : "Verifying your existing Steam session…";
 }
 
 void MenuManager::leave(NetworkManager& network) {
@@ -455,7 +466,16 @@ void MenuManager::response(NetworkManager& network, const PlatformClient::Respon
     if (!reply.error.empty() || invalid || reply.status < 200 || reply.status >= 300) {
         m_view.error = !reply.error.empty() ? reply.error : invalid ? "The service returned an invalid response." : text(value, "error");
         if (m_view.error.empty()) m_view.error = "The service request failed.";
-        if (reply.status == 401) { m_authenticated = false; network.shutdown(); m_view.status = "Steam authentication expired. Leave and open Multiplayer to reconnect."; }
+        if (reply.status == 401) {
+            m_authenticated = false;
+            m_platform.close();
+            network.shutdown();
+            m_room_id.clear();
+            m_worker_id.clear();
+            m_view.lobby = {};
+            m_view.screen = NativeMenu::Screen::Browser;
+            m_view.status = "Steam authentication expired. Leave and open Multiplayer to reconnect.";
+        }
         if (reply.tag == "queue") m_queued = false;
         return;
     }

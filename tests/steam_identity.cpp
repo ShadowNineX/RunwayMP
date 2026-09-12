@@ -69,5 +69,9 @@ int main() {
     require(identity.begin(), "ticket request did not restart after cancellation");
     dispatch_on_thread(300, 1);
     require(identity.poll() == RunwayMP::SteamIdentity::State::Ready, "retry after cancellation did not complete");
+    require(identity.begin_local_dev("local-test"), "local development identity did not start");
+    require(identity.steam_id() == "local-test", "local development identity did not cross the API boundary");
+    require(identity.ticket_hex().size() > std::string{"runwaymp-local:local-test:"}.size() * 2, "local development proof was empty");
+    identity.cancel();
     return 0;
 }

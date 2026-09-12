@@ -20,7 +20,7 @@ func newRootCommand(run func(ServerConfig) error) *cobra.Command {
 		RunE: func(command *cobra.Command, _ []string) error {
 			loader := newConfigLoader()
 			bindings := map[string]string{
-				"role": "role", "catalog_path": "catalog", "steam_helper_path": "steam-helper", "admission_key_path": "admission-key-file", "max_rooms": "max-rooms", "worker_base_port": "worker-base-port", "advertise_host": "advertise-host", "tls_cert_path": "tls-cert", "tls_key_path": "tls-key",
+				"role": "role", "catalog_path": "catalog", "steam_helper_path": "steam-helper", "local_dev_auth": "local-dev-auth", "admission_key_path": "admission-key-file", "max_rooms": "max-rooms", "worker_base_port": "worker-base-port", "advertise_host": "advertise-host", "tls_cert_path": "tls-cert", "tls_key_path": "tls-key",
 				"enet_port":         "enet-port",
 				"http_address":      "http-address",
 				"server_name":       "name",
@@ -50,6 +50,7 @@ func newRootCommand(run func(ServerConfig) error) *cobra.Command {
 	command.Flags().String("role", defaults.Role, "server role: relay, master, or worker")
 	command.Flags().String("catalog", defaults.CatalogPath, "operator-approved catalog JSON (master only)")
 	command.Flags().String("steam-helper", defaults.SteamHelperPath, "native Steam ticket verifier helper (master only)")
+	command.Flags().Bool("local-dev-auth", false, "enable synthetic per-process authentication for loopback development only")
 	command.Flags().String("admission-key-file", defaults.AdmissionKeyPath, "32+ byte private admission key file (master only)")
 	command.Flags().Int("max-rooms", defaults.MaxRooms, "maximum managed rooms")
 	command.Flags().Uint16("worker-base-port", defaults.WorkerBasePort, "first UDP port for managed workers")

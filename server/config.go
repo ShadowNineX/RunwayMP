@@ -15,6 +15,7 @@ type ServerConfig struct {
 	Role             string
 	CatalogPath      string
 	SteamHelperPath  string
+	LocalDevAuth     bool
 	AdmissionKeyPath string
 	MaxRooms         int
 	WorkerBasePort   uint16
@@ -52,6 +53,7 @@ func newConfigLoader() *viper.Viper {
 	loader.SetDefault("role", defaults.Role)
 	loader.SetDefault("catalog_path", defaults.CatalogPath)
 	loader.SetDefault("steam_helper_path", defaults.SteamHelperPath)
+	loader.SetDefault("local_dev_auth", false)
 	loader.SetDefault("admission_key_path", defaults.AdmissionKeyPath)
 	loader.SetDefault("max_rooms", defaults.MaxRooms)
 	loader.SetDefault("worker_base_port", defaults.WorkerBasePort)
@@ -93,7 +95,7 @@ func serverConfigFromViper(loader *viper.Viper) (ServerConfig, error) {
 		return ServerConfig{}, fmt.Errorf("enet port must be between 1 and 65535")
 	}
 	config := ServerConfig{
-		Role: loader.GetString("role"), CatalogPath: loader.GetString("catalog_path"), SteamHelperPath: loader.GetString("steam_helper_path"), AdmissionKeyPath: loader.GetString("admission_key_path"), MaxRooms: loader.GetInt("max_rooms"), WorkerBasePort: uint16(loader.GetUint("worker_base_port")), AdvertiseHost: loader.GetString("advertise_host"), TLSCertPath: loader.GetString("tls_cert_path"), TLSKeyPath: loader.GetString("tls_key_path"),
+		Role: loader.GetString("role"), CatalogPath: loader.GetString("catalog_path"), SteamHelperPath: loader.GetString("steam_helper_path"), LocalDevAuth: loader.GetBool("local_dev_auth"), AdmissionKeyPath: loader.GetString("admission_key_path"), MaxRooms: loader.GetInt("max_rooms"), WorkerBasePort: uint16(loader.GetUint("worker_base_port")), AdvertiseHost: loader.GetString("advertise_host"), TLSCertPath: loader.GetString("tls_cert_path"), TLSKeyPath: loader.GetString("tls_key_path"),
 		ENetPort:        uint16(enetPort),
 		HTTPAddress:     loader.GetString("http_address"),
 		ServerName:      loader.GetString("server_name"),

@@ -57,6 +57,19 @@ func TestSteamIDValidation(t *testing.T) {
 	}
 }
 
+func TestLocalDevVerifierRequiresItsSyntheticProof(t *testing.T) {
+	verifier := LocalDevVerifier{}
+	if id, err := verifier.Verify(context.Background(), []byte("runwaymp-local:local-test:100:1"), "local-test"); err != nil || id != "local-test" {
+		t.Fatalf("local proof rejected: id=%q err=%v", id, err)
+	}
+	if _, err := verifier.Verify(context.Background(), []byte("real-steam-ticket"), "local-test"); err == nil {
+		t.Fatal("accepted an arbitrary local proof")
+	}
+	if _, err := verifier.Verify(context.Background(), []byte("runwaymp-local:local-test:100:1"), "76561198000000000"); err == nil {
+		t.Fatal("accepted a real Steam identity in local mode")
+	}
+}
+
 func TestNativeHelperVerifierCategorizesRejectedNonzeroResponse(t *testing.T) {
 	for _, test := range []struct {
 		mode string

@@ -22,6 +22,9 @@ public:
     // Public calls stay on the game thread. Steam may dispatch responses on
     // Neodash's online thread; a bounded mailbox transfers those to poll().
     bool begin();
+    // Explicit local-platform test identity. This never touches Steam and is
+    // only selected by the loopback-only development client configuration.
+    bool begin_local_dev(std::string player_id);
     State poll();
     std::string steam_id() const;
     std::string ticket_hex() const;
