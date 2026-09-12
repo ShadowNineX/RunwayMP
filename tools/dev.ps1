@@ -138,7 +138,7 @@ try {
     Write-Host 'In every game instance, use Join server with 127.0.0.1 and this UDP port. Do not use Host locally; task dev already owns this relay.'
     if ($NoLaunch) { return }
 
-    Set-Content -LiteralPath (Join-Path $gameBinaryDirectory 'steam_appid.txt') -Value 1585250
+    Set-Content -LiteralPath (Join-Path $gameBinaryDirectory 'steam_appid.txt') -Value 1514950
     $shippingExecutable = Join-Path $gameBinaryDirectory 'Runway-Win64-Shipping.exe'
     $games = @()
     foreach ($index in 1..$Instances) {

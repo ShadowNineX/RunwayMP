@@ -98,6 +98,7 @@ private:
                                 RC::Unreal::UObject* current_world) -> bool;
     auto verify_native_start_anchor(NetworkManager& net_mgr,
                                     RC::Unreal::UObject* current_world) -> bool;
+    bool native_loading_reset_allowed();
     bool override_level_motion(RC::Unreal::UObject* actor, const RC::StringType& function_name);
 
     RC::Unreal::FWeakObjectPtr m_ghost_car_class;
@@ -148,6 +149,8 @@ private:
     bool m_discard_local_correction{false};
     NetworkManager* m_active_network{};
     bool m_managed_input_held{};
+    RC::Unreal::FWeakObjectPtr m_managed_input_car;
+    RC::Unreal::FWeakObjectPtr m_managed_input_controller;
     bool m_allow_managed_reset{};
     bool m_has_pending_managed_spawn{};
     RunwayProtocol::SpawnGrantPacket m_pending_managed_spawn{};
@@ -156,6 +159,11 @@ private:
     uint32_t m_reset_round{};
     uint32_t m_reset_spawn_generation{};
     std::string m_managed_travel_target;
+    std::string m_reported_native_anchor;
+    bool m_native_load_in_progress{};
+    bool m_native_load_timed_out{};
+    uint32_t m_native_load_epoch{};
+    std::chrono::steady_clock::time_point m_native_load_deadline{};
     std::chrono::steady_clock::time_point m_next_managed_travel_attempt{};
     std::chrono::steady_clock::time_point m_next_start_anchor_check{};
     bool m_native_start_anchor_verified{};

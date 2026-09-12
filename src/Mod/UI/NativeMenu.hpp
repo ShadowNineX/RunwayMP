@@ -13,7 +13,7 @@ public:
     enum class ActionKind : uint8_t {
         OpenMultiplayer, CloseMultiplayer, Refresh, QuickPlay, CancelQueue,
         CreateRoom, JoinRoom, JoinCode, CreateParty, JoinParty, LeaveParty, LeaveRoom,
-        LeaveMatch, Retry, SetReady, StartMatch, SelectMap, SuggestMap, VoteMap, SetMode,
+        LeaveMatch, Retry, SetReady, StartMatch, SelectMap, RandomMap, SuggestMap, VoteMap, SetMode,
         PreviousPage, NextPage, TogglePrivacy, SetPartyReady, ToggleRaceMenu,
     };
 
@@ -42,6 +42,7 @@ public:
         bool ready{};
         bool can_start{};
         bool private_room{};
+        bool editable{};
         std::string id;
         std::string name;
         std::string map_id;
@@ -59,6 +60,7 @@ public:
         bool create_room_available{};
         bool join_code_available{};
         bool party_available{};
+        bool actions_available{};
         std::string join_code;
         std::string status;
         std::string error;
@@ -91,6 +93,7 @@ public:
 
 private:
     struct Button;
+    void ensure_click_hook();
     void discover_main_menu();
     void inject_main_button();
     void render_view();
@@ -98,6 +101,8 @@ private:
     void press(Button& button);
     void queue(ActionKind kind, std::string value = {}, Rules rules = Rules::Retry);
     void set_native_menu_hidden(bool hidden);
+    void restore_input();
+    void restore_main_layout();
     void update_join_code();
     void update_dynamic_text();
     bool is_owned_widget(void* object) const;

@@ -6,7 +6,7 @@ Experimental multiplayer for **Neodash (Unreal Engine 4.26.2)**. Unreal vehicle 
 
 The client now enters multiplayer through a native **Multiplayer** menu. The player-facing ImGui tab and local-host controls have been removed. The native shell connects to an operator-configured master, uses a ticket from Neodash's existing Steam session, and exposes rooms, Quick Play, parties, readiness and room controls. HTTP runs away from Unreal; session generations discard late responses after leaving. Singleplayer does not initiate RunwayMP authentication or connections.
 
-**This is an integration build, not a public-ready multiplayer release.** No production endpoint or approved playable catalog is supplied. Native campaign revision verification and loading downloaded custom-map content remain blocked integration gates; a matching map ID or verified download alone cannot mark a client ready. Native menu/controller behavior, Steam verification with real accounts, travel, synchronized starts, reset/deleter behavior and multiplayer finishes still need live-game verification. Tests of the relay or worker lifecycle do not establish those game integrations.
+**This is an integration build, not a public-ready multiplayer release.** No production endpoint or approved playable catalog is supplied. Campaign CSV verification, custom CSV staging and the native level-loader route are implemented; native travel still needs live acceptance. A matching map ID or verified download alone cannot mark a client ready. Menu entry, compact spacing, paging, returning to the base menu, real Steam authentication and private lobby creation have been exercised in-game. Some banner hit areas need refinement. Synchronized starts, reset/deleter behavior and multiplayer finishes still need live-game verification. Tests of the relay or worker lifecycle do not establish those game integrations.
 
 The backend adds a master role for authenticated identity, directory, parties, reservations and operated rooms, with a bounded pool of separate Go worker processes. Clients cannot register arbitrary server endpoints or become gameplay authorities in managed rooms. The legacy relay remains available for protocol development only.
 
@@ -35,9 +35,15 @@ xmake build SteamAuthHelper
 
 The operator must provide an approved catalog, a private admission key file of at least 32 bytes, and the native Steam helper path. `--role master` also requires `--advertise-host` for clients to reach the worker UDP ports. Use `--worker-base-port` and `--max-rooms` to bound the pool. Public control APIs require `--tls-cert` and `--tls-key`; a loopback HTTP listener may sit behind an HTTPS reverse proxy. See `runwaymp.exe --help` for configuration flags.
 
-The helper loads only the Steam runtime explicitly named by `RUNWAYMP_STEAM_API_DLL`. It targets Neodash AppID 1585250, validates native session tickets asynchronously and fails closed without a working Steam verification route. `RUNWAYMP_STEAM_GSLT` optionally supplies the operator's game-server login token. No guest fallback, alternate login or production credential is included.
+The helper loads only the Steam runtime explicitly named by `RUNWAYMP_STEAM_API_DLL`. It targets Neodash AppID **1514950**, as recorded in its Steam installation manifest and [official store listing](https://store.steampowered.com/app/1514950/Neodash/), validates native session tickets asynchronously and fails closed without a working Steam verification route. It uses the SDK's `SteamInternal_GameServer_Init` call layout. `RUNWAYMP_STEAM_GSLT` optionally supplies the operator's game-server login token. No guest fallback, alternate login or production credential is included.
 
 Catalog revisions supply immutable identity, content hash, approved source and size limit, supported modes and trusted start/finish bounds. They must come from operator review and actual game integration evidence. The repository deliberately does not invent verified map coordinates or hashes.
+
+For a local operator test, use `./tools/platform-local.ps1 -Start -CatalogPath <approved-catalog.json>`. The launcher builds the operator, probes the configured Steam game-server runtime and writes a loopback client configuration under `dist/platform-local`. Use `-Status` or `-Stop` to inspect or stop only its owned process. Copy the generated client configuration into the installed mod explicitly. Diagnostic draft catalogs are not approved for racing. Launch Neodash through Steam to provide a live client session. Authentication logs contain bounded diagnostic categories, never ticket contents; the single native verifier returns a busy response when already in use.
+
+## Existing CustomServer repair
+
+`CustomServer` redirects the base game's online API and is separate from the RunwayMP lobby service. The optional repair in `tools/custom-server` handles an online manager that already exists when Lua loads and redirects native requests before dispatch, preserving their path and query. It retains the existing `https://neodash-api.qubiplex.com/` endpoint. With Neodash closed, run `./tools/custom-server/install.ps1` to back up and replace only that mod's script. The installer refuses a different configured endpoint. This repair is not included in the standard client package; it does not establish the remote service's availability.
 
 ## Validation
 
@@ -54,10 +60,13 @@ xmake build SteamAuthHelper
 xmake run PlatformClientTests
 xmake run ContentCacheTests
 xmake run RemoteMotionTests
+xmake build SteamIdentityTests
+xmake run SteamIdentityTests
+lua tests/custom_server.lua
 git diff --check
 ```
 
-The Go suite includes managed lifecycle, admission, control-plane and real worker-process checks. Content tests cover URL/hash/size bounds, invalid JSON and stale download completions. These tests require no Unreal Editor.
+The Go suite includes managed lifecycle, admission, control-plane, bounded Steam-helper failures and real worker-process checks. Content tests cover CSV structure, URL/hash/size bounds, staging quotas and stale completions. SteamIdentityTests uses a separate test-only fake Steam DLL to exercise callback delivery across threads and ticket cancellation; it is never packaged and does not prove real Steam acceptance. These tests require no Unreal Editor.
 
 For the production C++ relay smoke test, build a separate developer relay and run it on unused loopback ports:
 
@@ -79,7 +88,7 @@ That smoke checks the legacy relay's roster, maps/rules, clock/contact messages,
 - Well-formed, fresh current-map movement rejections return the accepted pose reliably on channel 0, at most four times per second. Stale and wrong-map reports are ignored. Malformed reports disconnect. Movement remains unreliable; session/lifecycle control is reliable on channel 1.
 - Peer traffic has a 480-packet burst / 240 packets-per-second budget and a separate 20-control burst / 5 controls-per-second budget. These are application limits; they do not prevent all transport-level denial of service.
 - Managed movement/corrections carry round and spawn generations. A managed spawn must come from server metadata and pass native readiness checks. The developer relay still has an untrusted first-pose baseline and should not be exposed as the public platform.
-- Content downloads use HTTPS, bounded sizes, SHA-256 and atomic installation into hash-named mod storage. This storage path is separate from the still-unproven native custom-map loader.
+- Content downloads use HTTPS, bounded sizes, SHA-256 and atomic installation into hash-named mod storage. Verified CSVs are staged into the native levels directory under hash-based names, with separate storage quotas. Native loading must still pass the approved start-anchor checks before readiness.
 - Physics, finish detection and supported obstacle behavior remain client-side. Dynamic/procedural tracks, one-life deleter coverage, reconnect behavior and leaderboard isolation need actual multi-instance acceptance tests before release.
 
 All Unreal access and ENet updates run from `EngineTickPost`; UE4SS's worker `on_update` must not touch game objects. Retained Unreal objects use weak references. `ghostCar_C.carRef` points to the local car and must never be treated as a remote actor. The mod preserves the existing checked UE4-specific spawn ABI and world-origin conversion.

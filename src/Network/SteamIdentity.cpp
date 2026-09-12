@@ -94,13 +94,12 @@ bool SteamIdentity::resolve_api() {
     if (!load_api()) { m_error = "Neodash's Steam API is unavailable"; return false; }
     const auto& value = api();
     const int user = value.get_hsteam_user();
+    if (!user) { m_error = "Steam has no active game session. Launch Neodash from your Steam library."; return false; }
     // SteamUser020 ships with Neodash's Steamworks 1.47 runtime. Do not fall
     // back to a guessed older interface: a mismatched vtable is unsafe.
     m_steam_user = value.find_user_interface(user, "SteamUser020");
-    if (!m_steam_user || !value.is_logged_on(m_steam_user)) {
-        m_error = "Steam is not logged in";
-        return false;
-    }
+    if (!m_steam_user) { m_error = "Neodash's Steam user interface is unavailable. Restart the game through Steam."; return false; }
+    if (!value.is_logged_on(m_steam_user)) { m_error = "Steam is offline. Reconnect Steam, then reopen Multiplayer."; return false; }
     const auto steam_id = value.get_steam_id(m_steam_user);
     if (steam_id == 0) { m_error = "Steam did not provide a player identity"; return false; }
     std::array<char, 32> decimal{};
@@ -143,15 +142,11 @@ bool SteamIdentity::begin() {
 }
 
 void SteamIdentity::on_ticket_response(uint32_t handle, int result) {
-    if (!on_owner_thread()) return;
-    if (m_state != State::Pending || handle != m_ticket_handle) return;
-    if (result == kEResultOK) {
-        m_state = State::Ready;
-        return;
-    }
-    clear_ticket();
-    m_error = "Steam rejected the authentication ticket request";
-    m_state = State::Failed;
+    // Do not access game-thread state from Steam's callback thread. Tickets
+    // requested by the base game share this callback ID, so match in poll().
+    const std::lock_guard lock(m_response_mutex);
+    if (m_responses.size() == 32) m_responses.erase(m_responses.begin());
+    m_responses.emplace_back(handle, result);
 }
 
 std::string SteamIdentity::ticket_hex() const {
@@ -166,8 +161,20 @@ std::string SteamIdentity::ticket_hex() const {
     return encoded;
 }
 
-SteamIdentity::State SteamIdentity::poll() const noexcept {
-    return on_owner_thread() ? m_state : State::Failed;
+SteamIdentity::State SteamIdentity::poll() {
+    if (!on_owner_thread()) return State::Failed;
+    std::vector<std::pair<uint32_t, int>> responses;
+    { const std::lock_guard lock(m_response_mutex); responses.swap(m_responses); }
+    for (const auto& [handle, result] : responses) {
+        if (m_state != State::Pending || handle != m_ticket_handle) continue;
+        if (result == kEResultOK) m_state = State::Ready;
+        else {
+            clear_ticket();
+            m_error = "Steam rejected the authentication ticket request";
+            m_state = State::Failed;
+        }
+    }
+    return m_state;
 }
 
 std::string SteamIdentity::steam_id() const {
@@ -201,6 +208,7 @@ void SteamIdentity::release_steam_resources() {
         api().cancel_auth_ticket(m_steam_user, m_ticket_handle);
     }
     m_ticket_handle = 0;
+    { const std::lock_guard lock(m_response_mutex); m_responses.clear(); }
     clear_ticket();
     m_steam_user = nullptr;
     if (m_state == State::Pending || m_state == State::Ready) m_state = State::Cancelled;

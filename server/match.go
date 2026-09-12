@@ -69,17 +69,18 @@ type managedCommand struct {
 // MatchRuntime contains no ENet calls. enetServer invokes it only from its run
 // goroutine, so phase changes and packet fan-out remain serialized with ENet.
 type MatchRuntime struct {
-	config      ManagedMatchConfig
-	phase       matchPhase
-	roundID     uint32
-	deadline    time.Time
-	raceStarted time.Time
-	players     map[uint32]*managedPlayer
-	commands    []managedCommand
-	pendingMap  *ManagedMatchConfig
-	mapChanged  bool
-	configured  bool
-	mu          sync.Mutex
+	config         ManagedMatchConfig
+	phase          matchPhase
+	roundID        uint32
+	deadline       time.Time
+	raceStarted    time.Time
+	players        map[uint32]*managedPlayer
+	commands       []managedCommand
+	pendingMap     *ManagedMatchConfig
+	startRequested bool
+	mapChanged     bool
+	configured     bool
+	mu             sync.Mutex
 }
 
 func NewMatchRuntime(config ManagedMatchConfig) (*MatchRuntime, error) {
@@ -210,6 +211,7 @@ func (m *MatchRuntime) Tick(now time.Time) (changed bool, grant bool) {
 	if pendingMap != nil && (m.phase == matchWaiting || m.phase == matchResults || m.phase == matchPreparing) {
 		m.config = *pendingMap
 		m.phase = matchWaiting
+		m.startRequested = false
 		m.deadline = time.Time{}
 		m.raceStarted = time.Time{}
 		for _, p := range m.players {
@@ -227,11 +229,17 @@ func (m *MatchRuntime) Tick(now time.Time) (changed bool, grant bool) {
 			m.phase = matchLoading
 			changed = true
 		}
-		if cmd.Kind == "start" && (m.phase == matchWaiting || m.phase == matchLoading) && m.readyToStart() {
-			m.beginStaging(now)
-			changed = true
-			grant = true
+		if cmd.Kind == "start" && (m.phase == matchWaiting || m.phase == matchLoading) {
+			m.startRequested = true
 		}
+		if cmd.Kind == "cancel_start" || cmd.Kind == "leave" {
+			m.startRequested = false
+		}
+	}
+	if m.config.ManualStart && m.startRequested && (m.phase == matchWaiting || m.phase == matchLoading) && m.readyToStart() {
+		m.beginStaging(now)
+		changed = true
+		grant = true
 	}
 	if !m.config.ManualStart && (m.phase == matchWaiting || m.phase == matchLoading) && m.readyToStart() {
 		{
@@ -286,6 +294,7 @@ func (m *MatchRuntime) Tick(now time.Time) (changed bool, grant bool) {
 }
 func (m *MatchRuntime) beginStaging(now time.Time) {
 	m.phase = matchStaging
+	m.startRequested = false
 	m.deadline = now.Add(3 * time.Second)
 	m.roundID++
 	if m.roundID == 0 {

@@ -28,7 +28,7 @@ template <> struct glz::meta<Response> {
 };
 
 namespace {
-constexpr uint32_t kRunwayAppID = 1585250;
+constexpr uint32_t kRunwayAppID = 1514950;
 constexpr int kValidateAuthTicketResponse = 143; // k_iSteamUserCallbacks + 43
 constexpr int kBeginAuthSessionOK = 0;
 constexpr int kAuthSessionResponseOK = 0;
@@ -74,27 +74,33 @@ std::optional<std::vector<uint8_t>> decode_base64(std::string_view text) {
     return decoded;
 }
 
-using InitSafe = bool (__cdecl *)(uint32_t, uint16_t, uint16_t, uint16_t, int, const char*);
+// SteamGameServer_Init's SDK wrapper calls this export with legacy Steam
+// port, game port, query port and EServerMode.
+using InitServer = bool (__cdecl *)(uint32_t, uint16_t, uint16_t, uint16_t, int, const char*);
 using Shutdown = void (__cdecl *)();
 using RunCallbacks = void (__cdecl *)();
 using GetHSteamUser = int (__cdecl *)();
-using GetHSteamPipe = int (__cdecl *)();
-using FindGameServerInterface = void* (__cdecl *)(int, int, const char*);
+using FindGameServerInterface = void* (__cdecl *)(int, const char*);
 using BeginAuthSession = int (__cdecl *)(void*, const void*, int, uint64_t);
 using EndAuthSession = void (__cdecl *)(void*, uint64_t);
 using BLoggedOn = bool (__cdecl *)(void*);
 using LogOn = void (__cdecl *)(void*, const char*);
 using LogOnAnonymous = void (__cdecl *)(void*);
 using EnableHeartbeats = void (__cdecl *)(void*, bool);
+using SetServerText = void (__cdecl *)(void*, const char*);
+using SetDedicatedServer = void (__cdecl *)(void*, bool);
+using GetAppID = uint32_t (__cdecl *)(void*);
 using RegisterCallback = void (__cdecl *)(void*, int);
 using UnregisterCallback = void (__cdecl *)(void*);
 
 struct SteamApi {
     HMODULE module{};
-    InitSafe init_safe{}; Shutdown shutdown{}; RunCallbacks run_callbacks{};
-    GetHSteamUser get_user{}; GetHSteamPipe get_pipe{}; FindGameServerInterface find_server{};
+    InitServer init_server{}; Shutdown shutdown{}; RunCallbacks run_callbacks{};
+    GetHSteamUser get_user{}; FindGameServerInterface find_server{};
     BeginAuthSession begin_auth{}; EndAuthSession end_auth{}; BLoggedOn logged_on{};
     LogOn log_on{}; LogOnAnonymous log_on_anonymous{}; EnableHeartbeats enable_heartbeats{};
+    SetServerText set_product{}, set_mod_dir{}, set_description{};
+    SetDedicatedServer set_dedicated{}; GetAppID get_app_id{};
     RegisterCallback register_callback{}; UnregisterCallback unregister_callback{};
 };
 
@@ -109,12 +115,15 @@ std::optional<SteamApi> load_steam() {
     auto module = LoadLibraryA(configured);
     if (!module) return std::nullopt;
     SteamApi api{}; api.module = module;
-    if (!load(module, api.init_safe, "SteamGameServer_InitSafe") || !load(module, api.shutdown, "SteamGameServer_Shutdown") ||
-        !load(module, api.run_callbacks, "SteamGameServer_RunCallbacks") || !load(module, api.get_user, "SteamAPI_GetHSteamUser") ||
-        !load(module, api.get_pipe, "SteamAPI_GetHSteamPipe") || !load(module, api.find_server, "SteamInternal_FindOrCreateGameServerInterface") ||
+    if (!load(module, api.init_server, "SteamInternal_GameServer_Init") || !load(module, api.shutdown, "SteamGameServer_Shutdown") ||
+        !load(module, api.run_callbacks, "SteamGameServer_RunCallbacks") || !load(module, api.get_user, "SteamGameServer_GetHSteamUser") ||
+        !load(module, api.find_server, "SteamInternal_FindOrCreateGameServerInterface") ||
         !load(module, api.begin_auth, "SteamAPI_ISteamGameServer_BeginAuthSession") || !load(module, api.end_auth, "SteamAPI_ISteamGameServer_EndAuthSession") ||
         !load(module, api.logged_on, "SteamAPI_ISteamGameServer_BLoggedOn") || !load(module, api.log_on, "SteamAPI_ISteamGameServer_LogOn") ||
         !load(module, api.log_on_anonymous, "SteamAPI_ISteamGameServer_LogOnAnonymous") || !load(module, api.enable_heartbeats, "SteamAPI_ISteamGameServer_EnableHeartbeats") ||
+        !load(module, api.set_product, "SteamAPI_ISteamGameServer_SetProduct") || !load(module, api.set_mod_dir, "SteamAPI_ISteamGameServer_SetModDir") ||
+        !load(module, api.set_description, "SteamAPI_ISteamGameServer_SetGameDescription") || !load(module, api.set_dedicated, "SteamAPI_ISteamGameServer_SetDedicatedServer") ||
+        !load(module, api.get_app_id, "SteamAPI_ISteamUtils_GetAppID") ||
         !load(module, api.register_callback, "SteamAPI_RegisterCallback") || !load(module, api.unregister_callback, "SteamAPI_UnregisterCallback")) {
         FreeLibrary(module); return std::nullopt;
     }
@@ -138,7 +147,7 @@ public:
         uint64_t steam_id{}; int32_t status{};
         std::memcpy(&steam_id, response, sizeof(steam_id));
         std::memcpy(&status, response + sizeof(steam_id), sizeof(status));
-        if (steam_id == expected) { received = true; accepted = status == kAuthSessionResponseOK; }
+        if (steam_id == expected) { received = true; response_code = status; accepted = status == kAuthSessionResponseOK; }
     }
     virtual void Run(void* data, bool, uint64_t) { Run(data); }
     virtual int GetCallbackSizeBytes() { return 24; }
@@ -148,6 +157,7 @@ public:
     uint64_t expected{};
     bool received{};
     bool accepted{};
+    int32_t response_code{-1};
 };
 
 struct ServerGuard {
@@ -159,14 +169,19 @@ struct ServerGuard {
 
 } // namespace
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
     if (argc != 2) { reply(false, {}, "invalid invocation"); return 2; }
-    std::string line;
-    if (!std::getline(std::cin, line) || line.size() > kMaxRequestBytes) { reply(false, {}, "invalid request"); return 2; }
+    const bool probe = std::string_view(argv[1]) == "--probe-login";
+    if (!probe && std::string_view(argv[1]) != "--runwaymp-steam-auth-json") { reply(false, {}, "invalid invocation"); return 2; }
     Request request;
-    if (glz::read_json(request, line) || !valid_steam_id(request.claimed_steam_id)) { reply(false, {}, "invalid request"); return 2; }
-    auto ticket = decode_base64(request.ticket);
-    if (!ticket) { reply(false, {}, "invalid ticket"); return 2; }
+    std::optional<std::vector<uint8_t>> ticket;
+    if (!probe) {
+        std::string line;
+        if (!std::getline(std::cin, line) || line.size() > kMaxRequestBytes) { reply(false, {}, "invalid request"); return 2; }
+        if (glz::read_json(request, line) || !valid_steam_id(request.claimed_steam_id)) { reply(false, {}, "invalid request"); return 2; }
+        ticket = decode_base64(request.ticket);
+        if (!ticket) { reply(false, {}, "invalid ticket"); return 2; }
+    }
 
     // Steam reads these at game-server initialization; this helper never loads
     // a DLL unless its exact path was supplied by the deployment operator.
@@ -180,27 +195,37 @@ int main(int argc, char**) {
     const auto steam_port = port_from_environment("RUNWAYMP_STEAM_PORT", 27015);
     const auto game_port = port_from_environment("RUNWAYMP_STEAM_GAME_PORT", 27016);
     const auto query_port = port_from_environment("RUNWAYMP_STEAM_QUERY_PORT", 27017);
-    if (!api.init_safe(0, steam_port, game_port, query_port, 3, "1.0.0.0")) { reply(false, {}, "Steam game-server initialization failed"); return 1; }
+    if (!api.init_server(0, steam_port, game_port, query_port, 3, "1.0.0.0")) { reply(false, {}, "Steam game-server initialization failed"); return 1; }
     guard.initialized = true;
-    void* server = api.find_server(api.get_user(), api.get_pipe(), "SteamGameServer013");
+    void* server = api.find_server(api.get_user(), "SteamGameServer013");
     if (!server) { reply(false, {}, "Steam game-server interface mismatch"); return 1; }
+    void* utils = api.find_server(api.get_user(), "SteamUtils009");
+    if (!utils || api.get_app_id(utils) != kRunwayAppID) { reply(false, {}, "Steam game-server runtime app ID mismatch"); return 1; }
+    // Steam requires these properties before either form of game-server login.
+    api.set_product(server, app_id.c_str());
+    api.set_mod_dir(server, "Runway");
+    api.set_description(server, "Neodash RunwayMP");
+    api.set_dedicated(server, true);
     api.enable_heartbeats(server, false);
     if (const char* gslt = std::getenv("RUNWAYMP_STEAM_GSLT"); gslt && *gslt) api.log_on(server, gslt); else api.log_on_anonymous(server);
     const auto login_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
     while (!api.logged_on(server) && std::chrono::steady_clock::now() < login_deadline) { api.run_callbacks(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
     if (!api.logged_on(server)) { reply(false, {}, "Steam game-server login timed out"); return 1; }
+    // A deployment probe never returns an authenticated player identity.
+    if (probe) { std::cout << "{\"runtime_ready\":true,\"logged_on\":true,\"app_id\":" << kRunwayAppID << "}" << std::endl; return 0; }
 
     uint64_t claimed{};
     std::from_chars(request.claimed_steam_id.data(), request.claimed_steam_id.data() + request.claimed_steam_id.size(), claimed);
     TicketCallback callback(claimed);
     api.register_callback(&callback, kValidateAuthTicketResponse);
     const int begin = api.begin_auth(server, ticket->data(), static_cast<int>(ticket->size()), claimed);
-    if (begin != kBeginAuthSessionOK) { api.unregister_callback(&callback); reply(false, {}, "Steam rejected ticket"); return 1; }
+    if (begin != kBeginAuthSessionOK) { api.unregister_callback(&callback); reply(false, {}, "Steam BeginAuthSession rejected ticket (code " + std::to_string(begin) + ")"); return 1; }
     const auto auth_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
     while (!callback.received && std::chrono::steady_clock::now() < auth_deadline) { api.run_callbacks(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
     api.end_auth(server, claimed);
     api.unregister_callback(&callback);
-    if (!callback.received || !callback.accepted) { reply(false, {}, "Steam ticket validation failed"); return 1; }
+    if (!callback.received) { reply(false, {}, "Steam ticket validation timed out"); return 1; }
+    if (!callback.accepted) { reply(false, {}, "Steam ticket validation rejected (code " + std::to_string(callback.response_code) + ")"); return 1; }
     reply(true, request.claimed_steam_id);
     return 0;
 }

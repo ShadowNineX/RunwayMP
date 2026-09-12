@@ -293,13 +293,36 @@ bool CopyApprovedLevelId(RC::Unreal::UObject* game_instance,
     for (int32_t index = 0; index < levels.Num(); ++index)
     {
         auto value = levels.GetRawPtr(index);
-        if (LevelIdMatches(element_property, value, requested_id))
+        if (element_property->GetStruct().Get() == destination->GetStruct().Get() &&
+            LevelIdMatches(element_property, value, requested_id))
         {
             destination->CopyCompleteValue(destination_value, value);
             return true;
         }
     }
     return false;
+}
+
+bool PrepareNativeLevelId(RC::Unreal::UObject* instance,
+                          const NetworkManager::ApprovedMapMetadata& map,
+                          RC::Unreal::FStructProperty* destination, void* value)
+{
+    if (!destination || !value || map.native_id.empty()) return false;
+    if (!map.custom_content) return CopyApprovedLevelId(instance, map.native_id, destination, value);
+    // The parameter buffer already initialized this live Blueprint struct.
+    // Only assign reflected fields; its FString/TArray layout is not an ABI.
+    auto type = destination->GetStruct().Get();
+    if (!type) return false;
+    const auto set_string = [type, value](const wchar_t* field, const std::string& text) {
+        auto base = type->GetPropertyByNameInChain(field);
+        if (!base || !base->IsA<RC::Unreal::FStrProperty>()) return false;
+        const RC::StringType wide{text.begin(), text.end()};
+        static_cast<RC::Unreal::FStrProperty*>(base)->SetPropertyValue(
+            base->ContainerPtrToValuePtr<void>(value), RC::Unreal::FString(wide.c_str()));
+        return true;
+    };
+    return set_string(STR("levelName_16_56B9FAFA4240C9D92AB904AE3B064569"), map.native_id) &&
+           set_string(STR("levelDisplayName_19_23FB8975430762D7D162FE813CE1F78E"), map.id);
 }
 
 RC::Unreal::UObject *GetCurrentGameMode(RC::Unreal::UObject *world)
@@ -928,6 +951,8 @@ auto EntityManager::set_local_input(RC::Unreal::UObject* car, RC::Unreal::UObjec
     if (!function || function->GetParmsSize() != sizeof(void*)) return;
     struct Params { RC::Unreal::UObject* PlayerController{}; } params{controller};
     car->ProcessEvent(function, &params);
+    m_managed_input_car = enabled ? nullptr : car;
+    m_managed_input_controller = enabled ? nullptr : controller;
 }
 
 auto EntityManager::apply_managed_spawn(NetworkManager& net_mgr, RC::Unreal::UObject* world,
@@ -1002,83 +1027,95 @@ auto EntityManager::apply_managed_spawn(NetworkManager& net_mgr, RC::Unreal::UOb
 auto EntityManager::request_managed_travel(NetworkManager& net_mgr,
                                            RC::Unreal::UObject* current_world) -> bool
 {
-    if (!net_mgr.is_managed_match() || !net_mgr.has_session() ||
-        net_mgr.get_session_map().empty())
-        return false;
     const auto& approved = net_mgr.approved_map();
-    const auto& target = net_mgr.get_session_map();
-    // Download hash verification alone does not prove Neodash can load a
-    // custom-map cache entry. Keep that path closed until its native loader
-    // contract is independently verified.
-    if (!approved.content_verified || approved.custom_content || approved.id != target)
-        return false;
-
+    if (!net_mgr.is_managed_match() || !net_mgr.has_session() || !IsObjectValid(current_world) ||
+        !approved.content_verified || approved.native_id.empty() || approved.native_path.empty() ||
+        approved.id != net_mgr.get_session_map()) return false;
+    auto instance = m_game_instance.Get();
+    if (!IsObjectValid(instance)) { GetCurrentLevelName(m_game_instance); instance = m_game_instance.Get(); }
+    if (!IsObjectValid(instance)) return false;
+    bool loading{};
+    if (!GetBoolProperty(instance, STR("isLoadingLevel"), loading)) return false;
+    if (loading) return true;
     const auto now = Clock::now();
-    if (m_managed_travel_target == target && now < m_next_managed_travel_attempt)
-        return true;
-    m_managed_travel_target = target;
-    m_next_managed_travel_attempt = now + std::chrono::milliseconds(750);
+    if (now < m_next_managed_travel_attempt) return true;
+    m_next_managed_travel_attempt = now + std::chrono::seconds(3);
 
-    // A level already running can use the game's canonical path directly.
-    // Parameters are constructed and copied through reflection because the
-    // FlevelID layout differs between the available generated SDK dumps.
-    auto game_mode = GetCurrentGameMode(current_world);
-    if (IsObjectValid(game_mode) &&
-        game_mode->GetClassPrivate()->GetName() == STR("GameModeSinglePlayer_C"))
-    {
-        auto load = game_mode->GetFunctionByNameInChain(STR("loadNextLevel"));
-        auto optional_base = load ? load->GetPropertyByNameInChain(STR("optionalLevelId")) : nullptr;
-        auto custom_base = load ? load->GetPropertyByNameInChain(STR("useCustom")) : nullptr;
-        auto optional_level = optional_base && optional_base->IsA<RC::Unreal::FStructProperty>()
-            ? static_cast<RC::Unreal::FStructProperty*>(optional_base) : nullptr;
-        auto use_custom = custom_base && custom_base->IsA<RC::Unreal::FBoolProperty>()
-            ? static_cast<RC::Unreal::FBoolProperty*>(custom_base) : nullptr;
-        ReflectedParameters parameters(load);
-        auto data = parameters.data();
-        if (load && optional_level && use_custom && data)
-        {
-            auto optional_value = optional_level->ContainerPtrToValuePtr<void>(data);
-            auto custom_value = use_custom->ContainerPtrToValuePtr<void>(data);
-            if (optional_value && custom_value &&
-                CopyApprovedLevelId(m_game_instance.Get(), target, optional_level, optional_value))
-            {
-                use_custom->SetPropertyValue(custom_value, false);
-                game_mode->ProcessEvent(load, data);
-                RC::Output::send(STR("[RunwayMP-Entity] Loading server-selected campaign map.\n"));
-                return true;
-            }
-        }
+    auto loader_class = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
+        nullptr, nullptr, STR("/Game/mapSaveAndLoad/mapSaverAndLoader.mapSaverAndLoader_C"));
+    auto switch_mode = instance->GetFunctionByNameInChain(STR("switchGameMode"));
+    auto current_level_base = instance->GetPropertyByNameInChain(STR("currentlLevelID"));
+    auto current_level = current_level_base && current_level_base->IsA<RC::Unreal::FStructProperty>()
+        ? static_cast<RC::Unreal::FStructProperty*>(current_level_base) : nullptr;
+    if (!loader_class || !switch_mode || switch_mode->GetParmsSize() != 1 || !current_level) return false;
+    const RC::Unreal::FTransform transform{RC::Unreal::FRotator{}.Quaternion(),
+        RC::Unreal::FVector{}, RC::Unreal::FVector{1, 1, 1}};
+    auto actor = RC::Unreal::UGameplayStatics::BeginDeferredActorSpawnFromClass(
+        current_world, loader_class, transform, RC::Unreal::ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+    if (!IsObjectValid(actor)) return false;
+    auto loader = FinishRemoteSpawn(actor, transform);
+    if (!IsObjectValid(loader)) { actor->K2_DestroyActor(); return false; }
+    auto function = loader->GetFunctionByNameInChain(STR("loadLevelFromIndexOrName"));
+    ReflectedParameters parameters(function);
+    auto data = parameters.data();
+    auto name = function ? function->GetPropertyByNameInChain(STR("levelName")) : nullptr;
+    auto level = function ? function->GetPropertyByNameInChain(STR("levelId")) : nullptr;
+    if (!data || !name || !name->IsA<RC::Unreal::FStrProperty>() ||
+        !level || !level->IsA<RC::Unreal::FStructProperty>() ||
+        static_cast<RC::Unreal::FStructProperty*>(level)->GetStruct().Get() != current_level->GetStruct().Get() ||
+        !PrepareNativeLevelId(instance, approved, static_cast<RC::Unreal::FStructProperty*>(level),
+            level->ContainerPtrToValuePtr<void>(data))) {
+        loader->K2_DestroyActor(); return false;
     }
+    const auto native_name = Utf8ToEngineString(approved.native_id);
+    static_cast<RC::Unreal::FStrProperty*>(name)->SetPropertyValue(
+        name->ContainerPtrToValuePtr<void>(data), RC::Unreal::FString(native_name.c_str()));
+    // Same entrypoint as levelBrowserCard.startLevel: the native resolver
+    // removes the old track or streams playMap2 with playerHUD2, then loads CSV.
+    // Mode 3 is the native browser's driving mode. Never guess a cooked map path.
+    m_native_start_anchor_verified = false;
+    net_mgr.set_native_start_anchor_verified(false);
+    m_managed_travel_target = approved.native_id + ":" + approved.content_hash;
+    m_native_load_in_progress = true;
+    m_native_load_timed_out = false;
+    m_native_load_epoch = net_mgr.get_session_epoch();
+    m_native_load_deadline = now + std::chrono::seconds(15);
+    m_gameplay_ready = false;
+    loader->ProcessEvent(function, data);
+    // The loader may destroy itself after the load; use validity before cleanup.
+    if (IsObjectValid(loader)) loader->K2_DestroyActor();
+    // Preserve the cooked browser's ordering: resolve/load first, then switch
+    // mode and reapply its selected level ID after that transition.
+    uint8_t browser_driving = 3;
+    instance->ProcessEvent(switch_mode, &browser_driving);
+    current_level->CopyCompleteValue(current_level->ContainerPtrToValuePtr<void>(instance),
+        level->ContainerPtrToValuePtr<void>(data));
+    RC::Output::send(STR("[RunwayMP-Entity] Requested verified native map: {}.\n"), native_name);
+    return true;
+}
 
-    // From the main menu, enter the native browser and use its card's own
-    // initialized Level value.  We never manufacture a level ID or invoke an
-    // arbitrary map loader; a missing native card leaves the client waiting.
-    auto card = RC::Unreal::UObjectGlobals::FindFirstOf(STR("levelBrowserCard_C"));
-    if (IsObjectValid(card) && card->GetWorld() == current_world)
-    {
-        auto level_base = card->GetPropertyByNameInChain(STR("Level"));
-        auto level = level_base && level_base->IsA<RC::Unreal::FStructProperty>()
-            ? static_cast<RC::Unreal::FStructProperty*>(level_base) : nullptr;
-        auto level_value = level ? level->ContainerPtrToValuePtr<void>(card) : nullptr;
-        auto start = card->GetFunctionByNameInChain(STR("startLevel"));
-        if (level && level_value && LevelIdMatches(level, level_value, target) &&
-            start && start->GetPropertiesSize() == 0)
-        {
-            card->ProcessEvent(start, nullptr);
-            RC::Output::send(STR("[RunwayMP-Entity] Loading server-selected browser map.\n"));
-            return true;
-        }
+bool EntityManager::native_loading_reset_allowed()
+{
+    if (!m_native_load_in_progress || m_gameplay_ready || !m_active_network ||
+        GetCurrentThreadId() != m_game_thread_id || Clock::now() >= m_native_load_deadline ||
+        !m_active_network->is_managed_match() || !m_active_network->has_session() ||
+        m_native_load_epoch != m_active_network->get_session_epoch()) {
+        m_native_load_in_progress = false;
+        return false;
     }
-    auto menu = RC::Unreal::UObjectGlobals::FindFirstOf(STR("mainMenuWidget_C"));
-    auto browse = IsObjectValid(menu) && menu->GetWorld() == current_world
-        ? menu->GetFunctionByNameInChain(STR("enterLevelBrowser")) : nullptr;
-    if (browse && browse->GetPropertiesSize() == 0)
-    {
-        menu->ProcessEvent(browse, nullptr);
-        RC::Output::send(STR("[RunwayMP-Entity] Opening native level browser for server-selected map.\n"));
-        return true;
+    const auto& map = m_active_network->approved_map();
+    if (!map.content_verified || map.id != m_active_network->get_session_map() ||
+        m_managed_travel_target != map.native_id + ":" + map.content_hash) {
+        m_native_load_in_progress = false;
+        return false;
     }
-    return false;
+    bool loading{};
+    auto instance = m_game_instance.Get();
+    if (!GetBoolProperty(instance, STR("isLoadingLevel"), loading) || !loading) return false;
+    auto base = instance->GetPropertyByNameInChain(STR("currentlLevelID"));
+    return base && base->IsA<RC::Unreal::FStructProperty>() &&
+        LevelIdMatches(static_cast<RC::Unreal::FStructProperty*>(base),
+            base->ContainerPtrToValuePtr<void>(instance), map.native_id);
 }
 
 auto EntityManager::verify_native_start_anchor(NetworkManager& net_mgr,
@@ -1086,7 +1123,6 @@ auto EntityManager::verify_native_start_anchor(NetworkManager& net_mgr,
 {
     if (!net_mgr.is_managed_match() || !IsObjectValid(current_world) ||
         !net_mgr.approved_map().content_verified ||
-        net_mgr.approved_map().custom_content ||
         !net_mgr.approved_map().expected_start_present ||
         net_mgr.approved_map().id != net_mgr.get_session_map())
         return false;
@@ -1136,6 +1172,13 @@ auto EntityManager::verify_native_start_anchor(NetworkManager& net_mgr,
         !std::isfinite(approved.expected_yaw) || !std::isfinite(approved.expected_roll))
         return false;
     const auto origin = GetWorldOrigin(current_world);
+    const auto anchor_key = approved.native_id + ":" + approved.content_hash;
+    if (m_reported_native_anchor != anchor_key) {
+        m_reported_native_anchor = anchor_key;
+        RC::Output::send(STR("[RunwayMP-Entity] Native start {}: position [{}, {}, {}], rotation [{}, {}, {}].\n"),
+            ToEngineString(approved.native_id), location.x + origin.X, location.y + origin.Y,
+            location.z + origin.Z, rotation.x, rotation.y, rotation.z);
+    }
     const auto position_error = std::sqrt(
         std::pow(location.x + origin.X - approved.expected_start_x, 2.0f) +
         std::pow(location.y + origin.Y - approved.expected_start_y, 2.0f) +
@@ -1217,7 +1260,7 @@ auto EntityManager::ensure_integrity_hooks() -> void
                                          L"GameModeSinglePlayer_C"))
                     {
                         if (m_active_network && m_active_network->is_managed_match()) {
-                            if (!m_allow_managed_reset) { if (m_active_network->is_one_life_match()) m_active_network->report_death(); else m_active_network->request_retry(); callback_data.PreventOriginalFunctionCall(); return; }
+                            if (!m_allow_managed_reset && !native_loading_reset_allowed()) { if (m_active_network->is_one_life_match()) m_active_network->report_death(); else m_active_network->request_retry(); callback_data.PreventOriginalFunctionCall(); return; }
                         }
                         on_local_restart();
                         RC::Output::send<RC::LogLevel::Error>(
@@ -1278,7 +1321,7 @@ auto EntityManager::ensure_integrity_hooks() -> void
                                          L"GameModeSinglePlayer_C"))
                     {
                         if (m_active_network && m_active_network->is_managed_match()) {
-                            if (!m_allow_managed_reset) { if (m_active_network->is_one_life_match()) m_active_network->report_death(); else m_active_network->request_retry(); callback_data.PreventOriginalFunctionCall(); return; }
+                            if (!m_allow_managed_reset && !native_loading_reset_allowed()) { if (m_active_network->is_one_life_match()) m_active_network->report_death(); else m_active_network->request_retry(); callback_data.PreventOriginalFunctionCall(); return; }
                         }
                         on_local_restart();
                         RC::Output::send<RC::LogLevel::Error>(
@@ -1836,6 +1879,8 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
     {
         if (m_was_connected)
         {
+            if (m_managed_input_held)
+                set_local_input(m_managed_input_car.Get(), m_managed_input_controller.Get(), true);
             restore_server_rules();
             clear_remote_players();
         }
@@ -1851,11 +1896,37 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         net_mgr.set_native_start_anchor_verified(false);
         net_mgr.set_native_finish_hook_supported(false);
         m_managed_input_held = false;
+        m_managed_input_car.Reset();
+        m_managed_input_controller.Reset();
+        m_managed_travel_target.clear();
+        m_native_load_timed_out = false;
+        m_native_load_deadline = {};
+        m_reported_native_anchor.clear();
+        m_native_load_in_progress = false;
+        m_has_pending_managed_spawn = false;
+        m_next_managed_travel_attempt = {};
         m_last_announced_map.clear();
         update_status(STR("Disconnected"));
         return;
     }
     m_was_connected = true;
+    const auto& selected_map = net_mgr.approved_map();
+    if (!net_mgr.is_managed_match() || !selected_map.content_verified ||
+        m_managed_travel_target != selected_map.native_id + ":" + selected_map.content_hash ||
+        m_native_load_epoch != net_mgr.get_session_epoch()) {
+        m_native_load_in_progress = false;
+        m_native_load_timed_out = false;
+        m_native_load_deadline = {};
+    } else if (m_native_load_deadline != Clock::time_point{} && Clock::now() >= m_native_load_deadline) {
+        m_native_load_in_progress = false;
+        m_native_load_timed_out = true;
+    }
+    if (m_native_load_timed_out) {
+        m_sync_active = m_gameplay_ready = false;
+        net_mgr.set_native_start_anchor_verified(false);
+        update_status(STR("Native map loading timed out. Leave the room and return to the main menu before retrying."));
+        return;
+    }
     const bool became_host = net_mgr.is_host() && !m_was_host;
     if (became_host)
     {
@@ -2059,7 +2130,11 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         update_status(STR("Server has no active map"));
         return;
     }
-    if (session_map != local_level_id)
+    const auto& approved_map = net_mgr.approved_map();
+    const bool managed_map_matches = approved_map.content_verified &&
+        local_level_id == approved_map.native_id && session_map == approved_map.id &&
+        m_managed_travel_target == approved_map.native_id + ":" + approved_map.content_hash;
+    if (net_mgr.is_managed_match() ? !managed_map_matches : session_map != local_level_id)
     {
         restore_server_rules();
         clear_remote_players();
@@ -2074,6 +2149,12 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         status += ToEngineString(session_map);
         status += net_mgr.is_managed_match() ? STR("; waiting for verified native travel") : STR("; select it in native menu");
         update_status(status);
+        return;
+    }
+    bool native_loading{};
+    if (net_mgr.is_managed_match() &&
+        (!GetBoolProperty(m_game_instance.Get(), STR("isLoadingLevel"), native_loading) || native_loading)) {
+        update_status(STR("Waiting for native level loading"));
         return;
     }
     if (current_world != m_current_world.Get())
@@ -2120,7 +2201,9 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
     }
     if (!m_gameplay_ready)
     {
+        m_native_load_in_progress = false;
         m_gameplay_ready = true;
+        m_native_load_deadline = {};
         RC::Output::send<RC::LogLevel::Error>(
             STR("[RunwayMP-Entity] Gameplay synchronization is ready.\n"));
     }
@@ -2138,7 +2221,7 @@ auto EntityManager::update(NetworkManager &net_mgr) -> void
         const bool may_drive = net_mgr.start_allowed() &&
             m_authorized_round == net_mgr.round_id() &&
             m_authorized_spawn_generation == net_mgr.spawn_generation();
-        if (may_drive == m_managed_input_held) {
+        if (may_drive == m_managed_input_held || (!may_drive && m_managed_input_car.Get() != local_car_obj)) {
             set_local_input(local_car_obj, pc, may_drive);
             m_managed_input_held = !may_drive;
         }

@@ -67,3 +67,74 @@ func TestManagedOneLifeRejectsRespawn(t *testing.T) {
 		t.Fatal("eliminated transform accepted")
 	}
 }
+
+func TestManualStartWaitsForDelayedNativeReady(t *testing.T) {
+	m, err := NewMatchRuntime(ManagedMatchConfig{RoomID: "r", WorkerID: "w", Mode: "retry", MapID: "level1-01", ManualStart: true, MinPlayers: 1, Start: clientTransform{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.Bind(1, "steam:1") {
+		t.Fatal("bind")
+	}
+	now := time.Now()
+	m.Queue("start")
+	if changed, grant := m.Tick(now); changed || grant {
+		t.Fatal("manual start raced ahead of native ready")
+	}
+	if !m.startRequested {
+		t.Fatal("manual start was not retained")
+	}
+	if !m.Ready(1, 0) {
+		t.Fatal("delayed native ready rejected")
+	}
+	if changed, grant := m.Tick(now.Add(time.Millisecond)); !changed || !grant {
+		t.Fatal("retained manual start did not stage after native ready")
+	}
+}
+
+func TestManualStartCancellationAndMapChangeClearPendingStart(t *testing.T) {
+	config := ManagedMatchConfig{RoomID: "r", WorkerID: "w", Mode: "retry", MapID: "level1-01", ManualStart: true, MinPlayers: 1, Start: clientTransform{}}
+	m, err := NewMatchRuntime(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.Bind(1, "steam:1") {
+		t.Fatal("bind")
+	}
+	now := time.Now()
+	m.Queue("start")
+	m.Queue("cancel_start")
+	if !m.Ready(1, 0) {
+		t.Fatal("ready")
+	}
+	if changed, grant := m.Tick(now); changed || grant || m.startRequested {
+		t.Fatal("cancelled manual start was retained")
+	}
+
+	m, err = NewMatchRuntime(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.Bind(1, "steam:1") {
+		t.Fatal("bind for map change")
+	}
+	m.Queue("start")
+	m.Tick(now.Add(time.Millisecond))
+	if !m.startRequested {
+		t.Fatal("manual start was not recorded")
+	}
+	updated := config
+	updated.MapID = "level1-02"
+	if err := m.SetNextMap(updated); err != nil {
+		t.Fatal(err)
+	}
+	if changed, grant := m.Tick(now.Add(2 * time.Millisecond)); !changed || grant || m.startRequested {
+		t.Fatal("map change did not clear pending manual start")
+	}
+	if !m.Ready(1, 0) {
+		t.Fatal("ready after map change")
+	}
+	if changed, grant := m.Tick(now.Add(3 * time.Millisecond)); changed || grant {
+		t.Fatal("cleared manual start restarted after map change")
+	}
+}

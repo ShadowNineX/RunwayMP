@@ -1,10 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ShadowNine/runwaymp/platform"
 )
 
 func TestCobraLoadsViperConfigWithCLIAndEnvironmentPrecedence(t *testing.T) {
@@ -97,5 +100,40 @@ func TestMissingOptionalDefaultConfigUsesDefaults(t *testing.T) {
 	}
 	if config != defaultServerConfig() {
 		t.Fatalf("got %+v, want defaults %+v", config, defaultServerConfig())
+	}
+}
+
+func TestLoadApprovedCatalogRejectsIncompleteAndDuplicateRevisions(t *testing.T) {
+	valid := platform.MapRevision{
+		ID: "level1-01", Revision: "build-1", SHA256: strings.Repeat("a", 64), MaxBytes: 1024,
+		Modes: []string{"retry"},
+	}
+	writeCatalog := func(t *testing.T, maps []platform.MapRevision) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "catalog.json")
+		data, err := json.Marshal(maps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	if _, err := loadApprovedCatalog(writeCatalog(t, []platform.MapRevision{valid})); err != nil {
+		t.Fatalf("valid operator catalog rejected: %v", err)
+	}
+	incomplete := valid
+	incomplete.SHA256 = ""
+	if _, err := loadApprovedCatalog(writeCatalog(t, []platform.MapRevision{incomplete})); err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("incomplete catalog error=%v", err)
+	}
+	unsafeID := valid
+	unsafeID.ID = "level1-01.csv"
+	if _, err := loadApprovedCatalog(writeCatalog(t, []platform.MapRevision{unsafeID})); err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("unsafe catalog id error=%v", err)
+	}
+	if _, err := loadApprovedCatalog(writeCatalog(t, []platform.MapRevision{valid, valid})); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("duplicate catalog error=%v", err)
 	}
 }

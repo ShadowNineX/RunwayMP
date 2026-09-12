@@ -8,7 +8,7 @@ This document captures repository-specific quirks, memory safety guidelines, UMG
 
 - **Game Executable**: `G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\Runway-Win64-Shipping.exe`
 - **Root Launcher**: `G:\SteamLibrary\steamapps\common\Neodash\Runway.exe`
-- **Steam App ID**: `1585250`
+- **Steam App ID**: `1514950`
 - **FModel Asset Exports**: `C:\Programs\FModel\Output\Exports\Runway\Content`
 - **UE4SS Log File**: `G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\UE4SS.log`
 - **Mod Installation Path**: `G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\Mods\RunwayMP`
@@ -69,10 +69,10 @@ Discovered from FModel JSON asset exports (`C:\Programs\FModel\Output\Exports\Ru
 
 ## 4. Steam DRM & Game Launch Behavior
 
-- Launching `Runway-Win64-Shipping.exe` directly via command line without Steam ownership context triggers `SteamAPI_RestartAppIfNecessary(1585250)`. This causes the direct executable to call `ExitProcess(0)` (graceful exit, no crash dump).
+- Launching `Runway-Win64-Shipping.exe` directly via command line without Steam ownership context triggers `SteamAPI_RestartAppIfNecessary(1514950)`. This causes the direct executable to call `ExitProcess(0)` (graceful exit, no crash dump).
 - **Correct Launch Procedure**:
-  - Write `1585250` to `steam_appid.txt` in `G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\`.
-  - Launch via `G:\SteamLibrary\steamapps\common\Neodash\Runway.exe` or `steam://rungameid/1585250`.
+  - Write `1514950` to `steam_appid.txt` in `G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\`.
+  - Launch via `G:\SteamLibrary\steamapps\common\Neodash\Runway.exe` or `steam://rungameid/1514950`.
 
 ---
 

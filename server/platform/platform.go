@@ -13,10 +13,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
+	"net/url"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +30,7 @@ const (
 	maxPlayersPerRoom = 8
 	maxPartySize      = 4
 	maxRequestBytes   = 64 << 10
+	maxMapBytes       = 128 << 20
 	sessionLifetime   = 15 * time.Minute
 	failedTicketTTL   = 5 * time.Second
 	PhaseWaiting      = "waiting"
@@ -38,17 +43,19 @@ const (
 )
 
 type MapRevision struct {
-	ID          string     `json:"id"`
-	Revision    string     `json:"revision"`
-	SHA256      string     `json:"sha256"`
-	DisplayName string     `json:"display_name"`
-	DownloadURL string     `json:"download_url"`
-	MaxBytes    int64      `json:"max_bytes"`
-	Start       [3]float64 `json:"start"`
-	Rotation    [3]float32 `json:"rotation"`
-	FinishMin   [3]float64 `json:"finish_min"`
-	FinishMax   [3]float64 `json:"finish_max"`
-	Modes       []string   `json:"modes"`
+	ID              string     `json:"id"`
+	Revision        string     `json:"revision"`
+	BuildIdentifier string     `json:"build_identifier"`
+	SHA256          string     `json:"sha256"`
+	DisplayName     string     `json:"display_name"`
+	DownloadURL     string     `json:"download_url"`
+	CustomContent   bool       `json:"custom_content"`
+	MaxBytes        int64      `json:"max_bytes"`
+	Start           [3]float64 `json:"start"`
+	Rotation        [3]float32 `json:"rotation"`
+	FinishMin       [3]float64 `json:"finish_min"`
+	FinishMax       [3]float64 `json:"finish_max"`
+	Modes           []string   `json:"modes"`
 }
 
 type RoomSettings struct {
@@ -112,7 +119,10 @@ type Config struct {
 	Verifier     Verifier
 	Workers      Workers
 	AdmissionKey []byte
-	Now          func() time.Time
+	// MaxConcurrentAuth bounds requests before calling the configured verifier.
+	// Native Steam helpers own one game-server runtime and therefore use one.
+	MaxConcurrentAuth int
+	Now               func() time.Time
 }
 
 type Platform struct {
@@ -179,7 +189,13 @@ func New(cfg Config) *Platform {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	p := &Platform{cfg: cfg, maps: make(map[string]MapRevision), rooms: make(map[string]*room), parties: make(map[string]*party), partyByPlayer: make(map[string]string), playerRoom: make(map[string]string), sessions: make(map[string]session), sessionByPlayer: make(map[string]string), usedTickets: make(map[string]time.Time), failedTickets: make(map[string]time.Time), authInflight: make(chan struct{}, 8), queued: make(map[string]queueEntry), usedNonces: make(map[string]time.Time), rate: make(map[string]rateBucket)}
+	if cfg.MaxConcurrentAuth <= 0 {
+		cfg.MaxConcurrentAuth = 8
+	}
+	if cfg.MaxConcurrentAuth > 64 {
+		cfg.MaxConcurrentAuth = 64
+	}
+	p := &Platform{cfg: cfg, maps: make(map[string]MapRevision), rooms: make(map[string]*room), parties: make(map[string]*party), partyByPlayer: make(map[string]string), playerRoom: make(map[string]string), sessions: make(map[string]session), sessionByPlayer: make(map[string]string), usedTickets: make(map[string]time.Time), failedTickets: make(map[string]time.Time), authInflight: make(chan struct{}, cfg.MaxConcurrentAuth), queued: make(map[string]queueEntry), usedNonces: make(map[string]time.Time), rate: make(map[string]rateBucket)}
 	for _, m := range cfg.Catalog {
 		if validMap(m) {
 			p.maps[mapKey(m.ID, m.Revision)] = cloneMap(m)
@@ -434,7 +450,8 @@ func (p *Platform) allow(remote string) bool {
 }
 
 func validMap(m MapRevision) bool {
-	if len(m.ID) == 0 || len(m.ID) > 64 || !validWireMapID(m.ID) || len(m.Revision) == 0 || len(m.Revision) > 128 || len(m.Modes) == 0 || m.MaxBytes < 0 {
+	if len(m.ID) == 0 || len(m.ID) > 64 || !validWireMapID(m.ID) || len(m.Revision) == 0 || len(m.Revision) > 128 ||
+		(m.BuildIdentifier != "" && (len(m.BuildIdentifier) > 128 || !validWireMapID(m.BuildIdentifier))) || len(m.Modes) == 0 || m.MaxBytes < 0 {
 		return false
 	}
 	if m.SHA256 != "" {
@@ -450,6 +467,53 @@ func validMap(m MapRevision) bool {
 	}
 	for _, mode := range m.Modes {
 		if mode != "retry" && mode != "one_life" {
+			return false
+		}
+	}
+	if m.CustomContent != (m.DownloadURL != "") {
+		return false
+	}
+	if m.CustomContent {
+		u, err := url.Parse(m.DownloadURL)
+		if err != nil || len(m.DownloadURL) > 2048 || strings.ContainsAny(m.DownloadURL, "\r\n\t#") || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" || m.SHA256 == "" || m.MaxBytes <= 0 || m.MaxBytes > maxMapBytes {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateCatalog is the stricter admission gate for operator-supplied
+// catalog files. Platform.New intentionally remains tolerant for small unit
+// fixtures and directory-only callers, while a master must never start with a
+// revision that its clients cannot verify and load.
+func ValidateCatalog(catalog []MapRevision) error {
+	if len(catalog) == 0 {
+		return errors.New("catalog is empty")
+	}
+	seen := make(map[string]struct{}, len(catalog))
+	for _, m := range catalog {
+		if !validMap(m) || !validCatalogMapID(m.ID) || m.SHA256 == "" || m.MaxBytes <= 0 || m.MaxBytes > maxMapBytes {
+			return fmt.Errorf("invalid immutable map revision %q@%q", m.ID, m.Revision)
+		}
+		key := mapKey(m.ID, m.Revision)
+		if _, exists := seen[key]; exists {
+			return fmt.Errorf("duplicate map revision %q@%q", m.ID, m.Revision)
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+// Catalog IDs are used by the native client as filenames under the game's
+// levels directory. Keep this narrower than the legacy wire identifier: no
+// dots or path separators, and within the 64-byte match packet field.
+func validCatalogMapID(value string) bool {
+	if len(value) == 0 || len(value) > 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' || ch == '-') {
 			return false
 		}
 	}
@@ -755,6 +819,11 @@ func (p *Platform) auth(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	id, err := p.cfg.Verifier.Verify(ctx, ticket, q.SteamID)
 	if err != nil || id == "" || id != q.SteamID {
+		if err != nil {
+			log.Printf("RunwayMP Steam ticket verification failed: %s", verifierDiagnostic(err))
+		} else {
+			log.Printf("RunwayMP Steam ticket verification failed: verification_identity_mismatch")
+		}
 		p.mu.Lock()
 		delete(p.usedTickets, digest)
 		if len(p.failedTickets) < 4096 {
@@ -773,6 +842,34 @@ func (p *Platform) auth(w http.ResponseWriter, r *http.Request) {
 	p.sessionByPlayer[id] = token
 	p.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]interface{}{"access_token": token, "player_id": id, "expires_in": 900})
+}
+
+type verifierDiagnosticError interface {
+	Diagnostic() string
+}
+
+var steamVerifierCodeDiagnostic = regexp.MustCompile(`^ticket_(begin|response)_([0-9]{1,3})$`)
+
+func verifierDiagnostic(err error) string {
+	var diagnostic verifierDiagnosticError
+	if !errors.As(err, &diagnostic) {
+		return "verification_failed"
+	}
+	switch diagnostic.Diagnostic() {
+	case "runtime_unavailable", "runtime_initialization_failed", "runtime_interface_mismatch", "runtime_app_id_mismatch", "login_failed",
+		"ticket_begin_rejected", "ticket_callback_failed", "ticket_timeout", "ticket_rejected",
+		"helper_rejected", "protocol_output_too_large", "protocol_successful_response_with_failed_exit",
+		"protocol_identity_mismatch", "helper_exit_without_valid_response", "protocol_invalid_response",
+		"context_deadline_exceeded", "context_canceled":
+		return diagnostic.Diagnostic()
+	default:
+		if matches := steamVerifierCodeDiagnostic.FindStringSubmatch(diagnostic.Diagnostic()); len(matches) == 3 {
+			if code, err := strconv.Atoi(matches[2]); err == nil && code <= 127 {
+				return diagnostic.Diagnostic()
+			}
+		}
+		return "verification_failed"
+	}
 }
 
 // me is the polling endpoint for the native UI.  It only ever returns an
@@ -1114,7 +1211,7 @@ func (p *Platform) roomsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	switch action {
 	case "join":
-		p.joinRoom(w, r, player, id)
+		p.joinRoom(w, r, player, id, false)
 	case "reconnect":
 		p.reconnectRoom(w, r, player, id)
 	case "settings":
@@ -1196,7 +1293,7 @@ func (p *Platform) ownRoomView(r *room, player string) map[string]interface{} {
 		members = append(members, map[string]interface{}{"player_id": id, "lobby_ready": r.LobbyReady[id], "admitted": r.Admitted[id]})
 	}
 	sort.Slice(members, func(i, j int) bool { return members[i]["player_id"].(string) < members[j]["player_id"].(string) })
-	v := map[string]interface{}{"room": roomView(r), "owner_id": r.Owner, "join_code": r.InviteCode, "members": members, "can_start": r.Owner == player && r.Snapshot.Phase == PhaseWaiting && admittedCount(r) >= 1, "own_ready": r.LobbyReady[player]}
+	v := map[string]interface{}{"room": roomView(r), "owner_id": r.Owner, "join_code": r.InviteCode, "members": members, "can_start": r.Owner == player && r.Snapshot.Phase == PhaseWaiting && roomReadyToStart(r), "own_ready": r.LobbyReady[player]}
 	if token := p.issueAdmissionLocked(r, player); token != "" {
 		v["admission_token"] = token
 	}
@@ -1210,6 +1307,21 @@ func admittedCount(r *room) int {
 		}
 	}
 	return n
+}
+
+// roomReadyToStart is the master-side lobby preflight. The worker remains the
+// authority for in-game ready packets, but Start must not be offered until all
+// current members reached that worker and opted in through the lobby.
+func roomReadyToStart(r *room) bool {
+	if len(r.Players) == 0 {
+		return false
+	}
+	for player := range r.Players {
+		if !r.Admitted[player] || !r.LobbyReady[player] {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Platform) joinRoomCode(w http.ResponseWriter, r *http.Request, player string) {
@@ -1232,10 +1344,10 @@ func (p *Platform) joinRoomCode(w http.ResponseWriter, r *http.Request, player s
 		writeError(w, http.StatusNotFound, "room not found")
 		return
 	}
-	p.joinRoom(w, r, player, id)
+	p.joinRoom(w, r, player, id, true)
 }
 
-func (p *Platform) joinRoom(w http.ResponseWriter, r *http.Request, player, id string) {
+func (p *Platform) joinRoom(w http.ResponseWriter, r *http.Request, player, id string, usingInviteCode bool) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
@@ -1243,6 +1355,11 @@ func (p *Platform) joinRoom(w http.ResponseWriter, r *http.Request, player, id s
 	p.mu.Lock()
 	room := p.rooms[id]
 	if room == nil {
+		p.mu.Unlock()
+		writeError(w, http.StatusNotFound, "room not found")
+		return
+	}
+	if !room.Settings.Public && !room.Players[player] && !usingInviteCode {
 		p.mu.Unlock()
 		writeError(w, http.StatusNotFound, "room not found")
 		return
@@ -1507,14 +1624,22 @@ func (p *Platform) commandRoom(w http.ResponseWriter, r *http.Request, player, i
 		writeError(w, 403, "room owner required")
 		return
 	}
-	if typ == "start" && (!x.Settings.Public && len(x.Players) < 1 || x.Settings.Public && len(x.Players) < 2) {
+	if typ == "start" && !roomReadyToStart(x) {
 		p.mu.Unlock()
-		writeError(w, 409, "not enough players")
+		writeError(w, 409, "all room members must join and be ready")
 		return
 	}
 	if typ == "ready" {
 		x.LobbyReady[player] = readyValue
 		p.mu.Unlock()
+		if !readyValue {
+			if commander, ok := p.cfg.Workers.(WorkerCommander); ok {
+				if err := commander.Command(r.Context(), id, WorkerCommand{Kind: "cancel_start", PlayerID: player}); err != nil {
+					writeError(w, http.StatusServiceUnavailable, "worker start cancellation failed")
+					return
+				}
+			}
+		}
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "lobby_ready"})
 		return
 	}
@@ -1599,6 +1724,10 @@ func (p *Platform) leaveRoom(w http.ResponseWriter, ctx context.Context, player,
 	p.mu.Unlock()
 	if empty && p.cfg.Workers != nil {
 		_ = p.cfg.Workers.Release(ctx, id)
+	} else if commander, ok := p.cfg.Workers.(WorkerCommander); ok {
+		// A pending manual start must not survive a member leaving the room.
+		// The ENet disconnect removes the player separately.
+		_ = commander.Command(ctx, id, WorkerCommand{Kind: "leave", PlayerID: player})
 	}
 	writeJSON(w, 200, map[string]bool{"left": true})
 }

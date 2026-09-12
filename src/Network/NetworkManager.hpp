@@ -25,6 +25,8 @@ public:
         std::string revision;
         std::string content_hash;
         std::string cache_path;
+        std::string native_id;
+        std::string native_path;
         std::string build_identifier;
         bool custom_content{false};
         bool content_verified{false};

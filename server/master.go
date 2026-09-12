@@ -33,7 +33,7 @@ func runMaster(config ServerConfig) error {
 		return err
 	}
 	defer pool.Close()
-	control := platform.New(platform.Config{Region: "eu", MaxRooms: config.MaxRooms, Catalog: catalog, Verifier: steamauth.NativeHelperVerifier{HelperPath: config.SteamHelperPath}, Workers: pool, AdmissionKey: key})
+	control := platform.New(platform.Config{Region: "eu", MaxRooms: config.MaxRooms, Catalog: catalog, Verifier: steamauth.NativeHelperVerifier{HelperPath: config.SteamHelperPath}, Workers: pool, AdmissionKey: key, MaxConcurrentAuth: 1})
 	pool.setPlatform(control)
 	server := &http.Server{Addr: config.HTTPAddress, Handler: control.Handler(), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
 	go func() {
@@ -102,6 +102,9 @@ func loadApprovedCatalog(path string) ([]platform.MapRevision, error) {
 		if err == nil {
 			err = errors.New("catalog is empty")
 		}
+		return nil, fmt.Errorf("invalid approved catalog: %w", err)
+	}
+	if err = platform.ValidateCatalog(catalog); err != nil {
 		return nil, fmt.Errorf("invalid approved catalog: %w", err)
 	}
 	return catalog, nil
@@ -241,7 +244,7 @@ func workerControlHandler(enet *enetServer, boot workerBootstrap) http.Handler {
 				http.Error(w, "settings not ready", 409)
 				return
 			}
-		case "prepare", "start", "leave", "suggest":
+		case "prepare", "start", "cancel_start", "leave", "suggest":
 			enet.ApplyManagedCommand(command.Kind)
 		default:
 			http.Error(w, "invalid command", 400)

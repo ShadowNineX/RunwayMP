@@ -14,6 +14,7 @@
 #include <utility>
 #include <algorithm>
 #include <filesystem>
+#include <random>
 #include <string_view>
 
 namespace {
@@ -231,6 +232,11 @@ void MenuManager::enter(NetworkManager& network) {
         m_view.error = "Multiplayer is not configured. Install the operator's client package with client.json.";
         return;
     }
+    if (text(configuration, "master_url").empty()) {
+        m_view.error = "No multiplayer service configured. Set master_url in client.json.";
+        m_view.status = "Multiplayer unavailable";
+        return;
+    }
     if (!m_platform.open(text(configuration, "master_url"), boolean(configuration, "allow_loopback_http"), m_view.error)) return;
     refresh_display_name(network, true);
     if (!m_identity.begin()) { m_view.error = m_identity.error(); return; }
@@ -272,15 +278,23 @@ void MenuManager::refresh() {
 void MenuManager::prepare_content(NetworkManager& network, const std::string& manifest) {
     if (manifest.empty() || manifest == m_prepared_manifest) return;
     m_prepared_manifest = manifest;
+    m_content_failed = false;
+    m_approved_metadata = {};
+    network.set_approved_map({});
     m_content.cancel(++m_content_generation);
     Json map;
-    if (glz::read_json(map, manifest)) return;
+    if (glz::read_json(map, manifest)) { m_content_failed = true; m_view.error = "The service returned invalid map metadata."; return; }
     NetworkManager::ApprovedMapMetadata approved;
     approved.id = text(map, "id"); approved.revision = text(map, "revision");
     approved.content_hash = text(map, "sha256");
     std::transform(approved.content_hash.begin(), approved.content_hash.end(), approved.content_hash.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     approved.build_identifier = text(map, "build_identifier");
     approved.custom_content = boolean(map, "custom_content") || !text(map, "download_url").empty();
+    if (!safe_id(approved.id) || approved.revision.empty() || !ContentCache::valid_sha256(approved.content_hash)) {
+        m_content_failed = true;
+        m_view.error = "The selected map has no valid immutable content identity.";
+        return;
+    }
     const auto& start = field(map, "start");
     const auto& rotation = field(map, "rotation");
     auto vector = [](const Json& array, float& x, float& y, float& z) {
@@ -299,12 +313,21 @@ void MenuManager::prepare_content(NetworkManager& network, const std::string& ma
     // The manifest itself never proves that this installation loaded its map.
     m_approved_metadata = approved;
     network.set_approved_map(approved);
+    wchar_t executable[32768]{};
+    const auto length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+    if (!length || length >= std::size(executable)) { m_content_failed = true; m_view.error = "Could not locate Neodash's level directory."; return; }
+    const auto levels = std::filesystem::path(executable).parent_path().parent_path().parent_path() / "Content" / "external" / "levels";
     if (approved.custom_content) {
         m_view.status = "Downloading and validating the approved map…";
-        if (!m_content.download(m_content_generation, {text(map, "download_url"), approved.content_hash, number(map, "max_bytes")}))
+        if (!m_content.download(m_content_generation, {text(map, "download_url"), approved.content_hash, number(map, "max_bytes")}, levels)) {
+            m_content_failed = true;
             m_view.error = "The approved map manifest cannot be downloaded safely.";
+        }
     } else {
-        m_view.status = "Waiting for native campaign revision verification.";
+        // Resolve only the game's own level directory, never a service-provided path.
+        m_view.status = "Verifying installed campaign content…";
+        m_content.verify_local(m_content_generation, levels / (approved.id + ".csv"),
+            {"", approved.content_hash, number(map, "max_bytes")});
     }
 }
 
@@ -317,6 +340,11 @@ void MenuManager::action(NetworkManager& network, const NativeMenu::Action& a) {
     const auto room_path = "/v1/rooms/" + m_room_id;
     switch (a.kind) {
     case A::Refresh:
+        if (m_content_failed) {
+            m_content_failed = false;
+            m_prepared_manifest.clear();
+            m_view.error.clear();
+        }
         if (network.get_state() == NetworkManager::State::Failed && !m_room_id.empty()) {
             m_worker_id.clear();
             send("reconnect", "POST", room_path + "/reconnect", "{}");
@@ -352,7 +380,11 @@ void MenuManager::action(NetworkManager& network, const NativeMenu::Action& a) {
     case A::Retry: network.request_retry(); break;
     case A::LeaveMatch:
     case A::LeaveRoom:
-        if (!m_room_id.empty()) { network.shutdown(); send("leave_room", "DELETE", room_path + "/leave"); }
+        if (!m_room_id.empty()) {
+            m_content.cancel(++m_content_generation);
+            m_prepared_manifest.clear(); m_approved_metadata = {}; m_content_failed = false;
+            network.shutdown(); send("leave_room", "DELETE", room_path + "/leave");
+        }
         break;
     case A::SetReady:
         body["ready"] = !m_view.lobby.ready;
@@ -362,9 +394,37 @@ void MenuManager::action(NetworkManager& network, const NativeMenu::Action& a) {
         if (!m_room_id.empty()) send("start", "POST", room_path + "/start", "{}");
         break;
     case A::SelectMap:
+    case A::RandomMap:
     case A::TogglePrivacy:
     case A::SetMode: {
-        const auto it = m_catalog.find(a.kind == A::SelectMap ? a.value : m_selected_map);
+        std::string selected_map = a.kind == A::SelectMap ? a.value : m_selected_map;
+        if (a.kind == A::SelectMap || a.kind == A::RandomMap) {
+            if (!m_view.actions_available || !m_view.lobby.owner || !m_view.lobby.editable) {
+                m_view.error = "Only the room owner can change maps while the room is waiting.";
+                break;
+            }
+        }
+        if (a.kind == A::RandomMap) {
+            std::string current_id;
+            if (const auto current = m_catalog.find(m_selected_map); current != m_catalog.end()) current_id = current->second.id;
+            std::vector<std::string> candidates;
+            std::vector<std::string> seen_ids;
+            for (const auto& map : m_view.maps) {
+                const auto approved = m_catalog.find(map.id);
+                if (approved == m_catalog.end() || !safe_id(approved->second.id) || approved->second.id == current_id ||
+                    std::find(seen_ids.begin(), seen_ids.end(), approved->second.id) != seen_ids.end()) continue;
+                seen_ids.push_back(approved->second.id);
+                candidates.push_back(approved->first);
+            }
+            if (candidates.empty()) {
+                m_view.error = current_id.empty() ? "No valid approved map is available to choose." : "No other approved map is available.";
+                break;
+            }
+            static std::mt19937 random{std::random_device{}()};
+            selected_map = candidates[std::uniform_int_distribution<size_t>(0, candidates.size() - 1)(random)];
+            m_view.status = "Choosing a different approved map…";
+        }
+        const auto it = m_catalog.find(selected_map);
         if (it == m_catalog.end() || m_room_id.empty()) break;
         Json selected; selected["id"] = it->second.id; selected["revision"] = it->second.revision;
         body["name"] = m_room_name;
@@ -399,7 +459,8 @@ void MenuManager::response(NetworkManager& network, const PlatformClient::Respon
         if (reply.tag == "queue") m_queued = false;
         return;
     }
-    m_view.error.clear();
+    // Background polls must not erase actionable download or command failures.
+    if (reply.tag != "catalog" && reply.tag != "directory" && reply.tag != "me") m_view.error.clear();
     if (reply.tag == "auth") {
         const auto token = text(value, "access_token");
         m_player_id = text(value, "player_id");
@@ -439,7 +500,10 @@ void MenuManager::response(NetworkManager& network, const PlatformClient::Respon
         return;
     }
     if (reply.tag == "cancel_queue") { m_queued = false; network.shutdown(); }
-    if (reply.tag == "leave_room" || reply.tag == "cancel_queue") { m_room_id.clear(); m_worker_id.clear(); m_view.lobby = {}; m_view.screen = NativeMenu::Screen::Browser; }
+    if (reply.tag == "leave_room" || reply.tag == "cancel_queue") {
+        m_room_id.clear(); m_worker_id.clear(); m_view.lobby = {}; m_view.screen = NativeMenu::Screen::Browser;
+        m_view.status = "Choose a race or create a custom match.";
+    }
     if (reply.tag == "ready") { m_view.lobby.ready = true; network.set_ready_intent(true); }
     if (reply.tag == "unready") { m_view.lobby.ready = false; network.set_ready_intent(false); }
     if (reply.tag == "me") {
@@ -463,6 +527,7 @@ void MenuManager::response(NetworkManager& network, const PlatformClient::Respon
         lobby.players = number(room, "players"); lobby.max_players = number(room, "capacity");
         lobby.owner = text(value, "owner_id") == m_player_id;
         lobby.private_room = !boolean(room, "public");
+        lobby.editable = text(room, "phase") == "waiting";
         m_view.join_code = text(value, "join_code");
         if (m_view.join_code.empty()) m_view.join_code = text(room, "join_code");
         lobby.can_start = lobby.owner && boolean(value, "can_start");
@@ -494,7 +559,10 @@ void MenuManager::response(NetworkManager& network, const PlatformClient::Respon
         }
         prepare_content(network, manifest);
     } else if (reply.tag == "me" && !m_room_id.empty() && !m_mutating) {
+        m_content.cancel(++m_content_generation);
+        m_prepared_manifest.clear(); m_approved_metadata = {}; m_content_failed = false;
         network.shutdown(); m_room_id.clear(); m_worker_id.clear(); m_view.lobby = {}; m_view.screen = NativeMenu::Screen::Browser;
+        m_view.status = "The lobby has closed. Choose a race or create a custom match.";
     }
     if (reply.tag != "me") m_next_poll = {};
 }
@@ -506,13 +574,16 @@ void MenuManager::update(NetworkManager& network) {
         for (const auto& reply : m_platform.take_responses()) response(network, reply);
         for (const auto& result : m_content.take_results()) {
             if (m_leaving || result.request_generation != m_content_generation || result.sha256 != m_approved_metadata.content_hash) continue;
-            if (!result.error.empty()) { m_view.error = result.error; continue; }
-            if (result.path.empty()) continue;
+            if (!result.error.empty()) { m_content_failed = true; m_view.error = result.error; continue; }
+            if (result.path.empty() || result.native_path.empty()) { m_content_failed = true; m_view.error = "Verified content has no native level file."; continue; }
             const auto path = result.path.u8string();
             m_approved_metadata.cache_path.assign(reinterpret_cast<const char*>(path.data()), path.size());
+            const auto native_path = result.native_path.u8string();
+            m_approved_metadata.native_path.assign(reinterpret_cast<const char*>(native_path.data()), native_path.size());
+            m_approved_metadata.native_id = m_approved_metadata.custom_content ? "runwaymp-" + result.sha256 : m_approved_metadata.id;
             m_approved_metadata.content_verified = true;
             network.set_approved_map(m_approved_metadata);
-            m_view.status = "Map download verified. Waiting for native loading and spawn preparation.";
+            m_view.status = "Map content verified. Loading and preparing the race…";
         }
         if (m_leaving && now >= m_leave_deadline) finish_leave();
         if (!m_leaving && m_platform.active()) {
@@ -541,6 +612,7 @@ void MenuManager::update(NetworkManager& network) {
         }
     }
     const bool available = m_authenticated && !m_leaving && !m_mutating && !m_faulted;
+    m_view.actions_available = available;
     m_view.refresh_available = available;
     m_view.quick_play_available = available && !m_queued && m_room_id.empty() && (!m_view.party.active || m_view.party.leader);
     m_view.create_room_available = m_view.quick_play_available && !m_catalog.empty();

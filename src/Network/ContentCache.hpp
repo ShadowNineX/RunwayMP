@@ -11,9 +11,9 @@
 #include <thread>
 #include <vector>
 
-// Downloads only catalog-approved JSON into <mod root>/content-cache.  A
-// verified cache file is not proof that the native game can load it; callers
-// must keep native map integration behind its own compatibility gate.
+// Downloads catalog-approved native level CSV files into <mod root>/content-cache.
+// A verified file is not proof that the native game has loaded it; callers must
+// keep native map integration behind its own compatibility gate.
 class ContentCache {
 public:
     static constexpr uint64_t DefaultMaxBytes = 64ull * 1024 * 1024;
@@ -28,6 +28,9 @@ public:
         uint64_t request_generation{};
         std::string sha256;
         std::filesystem::path path;
+        // Set for a verified installed campaign level. This is deliberately an
+        // absolute path supplied by the trusted native-level resolver.
+        std::filesystem::path native_path;
         std::string error;
     };
 
@@ -38,13 +41,19 @@ public:
     ContentCache(const ContentCache&) = delete;
     ContentCache& operator=(const ContentCache&) = delete;
 
-    bool download(uint64_t request_generation, Manifest manifest);
+    // When native_directory is supplied, the verified cache file is also
+    // staged there under a fixed content-hash filename for the native loader.
+    bool download(uint64_t request_generation, Manifest manifest, std::filesystem::path native_directory = {});
+    // Verifies an already-installed native level on the cache worker. The
+    // caller owns map-id-to-filename resolution; this API never derives paths.
+    bool verify_local(uint64_t request_generation, std::filesystem::path absolute_path, Manifest manifest);
     void cancel(uint64_t next_generation);
     std::vector<Result> take_results();
 
     static bool valid_sha256(const std::string& value);
     static bool valid_https_url(const std::string& value);
     static bool plain_json(std::span<const uint8_t> data);
+    static bool valid_level_csv(std::span<const uint8_t> data);
     static std::string sha256_hex(std::span<const uint8_t> data);
     static bool hash_matches(std::span<const uint8_t> data, const std::string& expected_sha256);
     static bool completion_is_current(uint64_t request_generation, uint64_t current_generation) {
@@ -52,9 +61,17 @@ public:
     }
 
 private:
-    struct Request { uint64_t generation{}; Manifest manifest; };
+    struct Request {
+        enum class Kind { Download, VerifyLocal };
+        uint64_t generation{};
+        Manifest manifest;
+        std::filesystem::path local_path;
+        std::filesystem::path native_directory;
+        Kind kind{Kind::Download};
+    };
     void run(std::stop_token stop);
     Result fetch(const Request& request);
+    Result verify_local_file(const Request& request);
     void publish(Result result);
     bool current(uint64_t request_generation) const;
 

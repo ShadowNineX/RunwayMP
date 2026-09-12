@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -17,11 +19,10 @@ public:
     SteamIdentity(const SteamIdentity&) = delete;
     SteamIdentity& operator=(const SteamIdentity&) = delete;
 
-    // All calls must stay on the game thread that calls begin(). Steam invokes
-    // this callback through Neodash's game-thread callback pump; off-thread
-    // callers fail closed rather than racing its Steam callback state.
+    // Public calls stay on the game thread. Steam may dispatch responses on
+    // Neodash's online thread; a bounded mailbox transfers those to poll().
     bool begin();
-    State poll() const noexcept;
+    State poll();
     std::string steam_id() const;
     std::string ticket_hex() const;
     std::string error() const;
@@ -44,6 +45,8 @@ private:
     std::string m_error;
     State m_state{State::Idle};
     uint32_t m_owner_thread{};
+    std::mutex m_response_mutex;
+    std::vector<std::pair<uint32_t, int>> m_responses;
 };
 
 } // namespace RunwayMP

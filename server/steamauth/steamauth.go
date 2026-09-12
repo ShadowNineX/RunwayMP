@@ -5,6 +5,7 @@
 package steamauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,11 +13,47 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
-	"sync"
 )
 
 var ErrUnavailable = errors.New("native Steam ticket verifier is not configured")
+var errHelperOutputLimit = errors.New("native Steam verifier output limit exceeded")
+
+var (
+	beginAuthCodePattern = regexp.MustCompile(`^Steam BeginAuthSession rejected ticket \(code ([0-9]{1,3})\)$`)
+	responseCodePattern  = regexp.MustCompile(`^Steam ticket validation rejected \(code ([0-9]{1,3})\)$`)
+)
+
+// VerificationError carries only a stable operator diagnostic category. It
+// deliberately excludes helper text, tickets, and claimed Steam IDs.
+type VerificationError struct{ Category string }
+
+func (e *VerificationError) Error() string      { return "native Steam verifier: " + e.Category }
+func (e *VerificationError) Diagnostic() string { return e.Category }
+
+type boundedBuffer struct {
+	data     bytes.Buffer
+	limit    int
+	exceeded bool
+}
+
+func (b *boundedBuffer) Write(data []byte) (int, error) {
+	remaining := b.limit - b.data.Len()
+	if remaining <= 0 {
+		b.exceeded = true
+		return len(data), errHelperOutputLimit
+	}
+	if len(data) > remaining {
+		_, _ = b.data.Write(data[:remaining])
+		b.exceeded = true
+		return len(data), errHelperOutputLimit
+	}
+	return b.data.Write(data)
+}
+
+func (b *boundedBuffer) Bytes() []byte { return b.data.Bytes() }
 
 type NativeHelperVerifier struct {
 	// HelperPath is an operator-provisioned executable linked against the
@@ -25,9 +62,9 @@ type NativeHelperVerifier struct {
 	HelperPath string
 }
 
-// SteamGameServer_InitSafe owns the configured ports, so isolated helper
+// Steam game-server initialization owns the configured ports, so isolated helper
 // processes cannot run concurrently against one operator installation.
-var nativeHelperMu sync.Mutex
+var nativeHelperSlot = make(chan struct{}, 1)
 
 type helperRequest struct {
 	Ticket         string `json:"ticket"`
@@ -51,25 +88,91 @@ func (v NativeHelperVerifier) Verify(ctx context.Context, ticket []byte, claimed
 	if err != nil {
 		return "", fmt.Errorf("encode native Steam request: %w", err)
 	}
-	nativeHelperMu.Lock()
-	defer nativeHelperMu.Unlock()
+	select {
+	case nativeHelperSlot <- struct{}{}:
+		defer func() { <-nativeHelperSlot }()
+	case <-ctx.Done():
+		return "", &VerificationError{Category: "context_" + contextCategory(ctx.Err())}
+	}
 	command := exec.CommandContext(ctx, v.HelperPath, "--runwaymp-steam-auth-json")
 	command.Stdin = strings.NewReader(string(payload))
-	output, err := command.Output()
-	if err != nil {
-		return "", fmt.Errorf("native Steam verifier: %w", err)
+	stdout := &boundedBuffer{limit: 4096}
+	stderr := &boundedBuffer{limit: 4096}
+	command.Stdout, command.Stderr = stdout, stderr
+	runErr := command.Run()
+	if stdout.exceeded || stderr.exceeded || errors.Is(runErr, errHelperOutputLimit) {
+		return "", &VerificationError{Category: "protocol_output_too_large"}
 	}
-	if len(output) > 4096 {
-		return "", errors.New("native Steam verifier returned too much data")
+	if response, err := decodeResponse(stdout.Bytes()); err == nil {
+		if !response.Valid {
+			return "", &VerificationError{Category: helperCategory(response.Error)}
+		}
+		if runErr != nil {
+			return "", &VerificationError{Category: "protocol_successful_response_with_failed_exit"}
+		}
+		if response.SteamID != claimedSteamID || !validSteamID(response.SteamID) {
+			return "", &VerificationError{Category: "protocol_identity_mismatch"}
+		}
+		return response.SteamID, nil
 	}
-	response, err := decodeResponse(output)
-	if err != nil {
-		return "", err
+	if ctx.Err() != nil {
+		return "", &VerificationError{Category: "context_" + contextCategory(ctx.Err())}
 	}
-	if !response.Valid || response.SteamID != claimedSteamID || !validSteamID(response.SteamID) {
-		return "", errors.New("native Steam verifier rejected ticket")
+	if runErr != nil {
+		return "", &VerificationError{Category: "helper_exit_without_valid_response"}
 	}
-	return response.SteamID, nil
+	return "", &VerificationError{Category: "protocol_invalid_response"}
+}
+
+func contextCategory(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "deadline_exceeded"
+	}
+	return "canceled"
+}
+
+// helperCategory recognizes only broad, non-sensitive failure classes. The
+// raw helper string is never returned or logged because it is operator input.
+func helperCategory(value string) string {
+	if matches := beginAuthCodePattern.FindStringSubmatch(value); len(matches) == 2 && validSteamResultCode(matches[1]) {
+		return "ticket_begin_" + matches[1]
+	}
+	if matches := responseCodePattern.FindStringSubmatch(value); len(matches) == 2 && validSteamResultCode(matches[1]) {
+		return "ticket_response_" + matches[1]
+	}
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "steam ticket validation timed out" {
+		return "ticket_timeout"
+	}
+	if value == "steam game-server runtime app id mismatch" {
+		return "runtime_app_id_mismatch"
+	}
+	switch {
+	case strings.Contains(value, "runtime"):
+		return "runtime_unavailable"
+	case strings.Contains(value, "initialization"):
+		return "runtime_initialization_failed"
+	case strings.Contains(value, "interface"):
+		return "runtime_interface_mismatch"
+	case strings.Contains(value, "login"):
+		return "login_failed"
+	case strings.Contains(value, "begin"):
+		return "ticket_begin_rejected"
+	case strings.Contains(value, "callback"):
+		return "ticket_callback_failed"
+	case strings.Contains(value, "timeout") || strings.Contains(value, "timed out"):
+		return "ticket_timeout"
+	case strings.Contains(value, "ticket"):
+		return "ticket_rejected"
+	default:
+		return "helper_rejected"
+	}
+}
+
+// validSteamResultCode accepts canonical, bounded result numbers only.
+func validSteamResultCode(value string) bool {
+	code, err := strconv.Atoi(value)
+	return err == nil && code >= 0 && code <= 127 && strconv.Itoa(code) == value
 }
 
 func decodeResponse(data []byte) (helperResponse, error) {

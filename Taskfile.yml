@@ -71,7 +71,7 @@ tasks:
     vars:
       INSTANCES: '{{.INSTANCES | default "1"}}'
     cmds:
-      - cmd: 'powershell -NoProfile -Command "Set-Content -Path G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\steam_appid.txt -Value 1585250; 1..{{.INSTANCES}} | ForEach-Object { Start-Process -WorkingDirectory G:\SteamLibrary\steamapps\common\Neodash -FilePath G:\SteamLibrary\steamapps\common\Neodash\Runway.exe -ArgumentList \"-ALLOW_MULTIPLE_INSTANCES -windowed -ResX=1280 -ResY=720\"; Start-Sleep -Seconds 2 }"'
+      - cmd: 'powershell -NoProfile -Command "Set-Content -Path G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\steam_appid.txt -Value 1514950; 1..{{.INSTANCES}} | ForEach-Object { Start-Process -WorkingDirectory G:\SteamLibrary\steamapps\common\Neodash -FilePath G:\SteamLibrary\steamapps\common\Neodash\Runway.exe -ArgumentList \"-ALLOW_MULTIPLE_INSTANCES -windowed -ResX=1280 -ResY=720\"; Start-Sleep -Seconds 2 }"'
 
   dev:
     desc: Build and deploy, run a local relay, and launch game instances (e.g., task dev INSTANCES=2). Keep this terminal open while testing.

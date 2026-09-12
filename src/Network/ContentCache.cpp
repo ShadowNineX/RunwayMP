@@ -12,9 +12,12 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <iterator>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -110,6 +113,12 @@ public:
         m_committed = MoveFileExW(m_path.c_str(), final.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
         return m_committed;
     }
+    bool commit_new(const std::filesystem::path& final) {
+        if (!valid() || !FlushFileBuffers(m_file)) return false;
+        close();
+        m_committed = MoveFileExW(m_path.c_str(), final.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+        return m_committed;
+    }
 private:
     void close() { if (m_file != INVALID_HANDLE_VALUE) { CloseHandle(m_file); m_file = INVALID_HANDLE_VALUE; } }
     HANDLE m_file{INVALID_HANDLE_VALUE};
@@ -120,6 +129,123 @@ private:
 
 constexpr uint64_t kCacheQuotaBytes = 1024ull * 1024 * 1024;
 constexpr size_t kCacheQuotaFiles = 512;
+constexpr uint64_t kNativeStageQuotaBytes = 1024ull * 1024 * 1024;
+constexpr size_t kNativeStageQuotaFiles = 512;
+
+bool read_regular_file(const std::filesystem::path& path, uint64_t maximum, std::vector<uint8_t>& bytes) {
+    if (!path.is_absolute() || maximum == 0 || maximum > ContentCache::AbsoluteMaxBytes) return false;
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    struct Close { HANDLE value; ~Close() { CloseHandle(value); } } close{handle};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    const uint64_t size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    if (size == 0 || size > maximum || size > ContentCache::AbsoluteMaxBytes || size > static_cast<uint64_t>(SIZE_MAX)) return false;
+    bytes.resize(static_cast<size_t>(size));
+    size_t offset{};
+    while (offset < bytes.size()) {
+        const DWORD wanted = static_cast<DWORD>(std::min<size_t>(bytes.size() - offset, 64 * 1024));
+        DWORD read{};
+        if (!ReadFile(handle, bytes.data() + offset, wanted, &read, nullptr) || read == 0) return false;
+        offset += read;
+    }
+    return true;
+}
+
+std::string_view trim(std::string_view value) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
+    return value;
+}
+
+bool finite_number(std::string_view text) {
+    text = trim(text);
+    if (text.empty() || text.size() > 96) return false;
+    std::string copy(text);
+    char* end{};
+    const float value = std::strtof(copy.c_str(), &end);
+    return end == copy.c_str() + copy.size() && std::isfinite(value);
+}
+
+bool transform_is_finite(const std::vector<std::string_view>& columns) {
+    if (columns.size() < 10) return false;
+    for (size_t i = 1; i < 10; ++i) if (!finite_number(columns[i])) return false;
+    return true;
+}
+
+bool safe_directory(const std::filesystem::path& path) {
+    if (!path.is_absolute()) return false;
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    struct Close { HANDLE value; ~Close() { CloseHandle(value); } } close{handle};
+    BY_HANDLE_FILE_INFORMATION info{};
+    return GetFileInformationByHandle(handle, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+bool safe_regular_file_size(const std::filesystem::path& path, uint64_t& size) {
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    struct Close { HANDLE value; ~Close() { CloseHandle(value); } } close{handle};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    return true;
+}
+
+bool native_stage_filename(const std::wstring& filename) {
+    if (filename.size() != 77 || filename.substr(0, 9) != L"runwaymp-" || filename.substr(73) != L".csv") return false;
+    std::string hash;
+    hash.reserve(64);
+    for (size_t i = 9; i < 73; ++i) {
+        if (filename[i] > 0x7f) return false;
+        hash.push_back(static_cast<char>(filename[i]));
+    }
+    return ContentCache::valid_sha256(hash);
+}
+
+bool native_stage_quota_allows(const std::filesystem::path& directory, uint64_t incoming_bytes) {
+    uint64_t total{};
+    size_t files{};
+    std::error_code error;
+    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(directory, error)) {
+        if (error) return false;
+        if (!native_stage_filename(entry.path().filename().wstring())) continue;
+        // A RunwayMP-owned name must always be our regular file. A reparse
+        // point or any other type is unsafe and must not be treated as quota.
+        uint64_t bytes{};
+        if (!safe_regular_file_size(entry.path(), bytes) || bytes > kNativeStageQuotaBytes || total > kNativeStageQuotaBytes - bytes) return false;
+        total += bytes;
+        ++files;
+    }
+    return files < kNativeStageQuotaFiles && incoming_bytes <= kNativeStageQuotaBytes &&
+        total <= kNativeStageQuotaBytes - incoming_bytes;
+}
+
+bool stage_native_csv(const std::filesystem::path& directory, const std::string& hash, std::span<const uint8_t> content,
+                      std::filesystem::path& destination) {
+    if (!safe_directory(directory)) return false;
+    destination = directory / ("runwaymp-" + hash + ".csv");
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(destination, error);
+    if (!error && status.type() != std::filesystem::file_type::not_found) {
+        std::vector<uint8_t> existing;
+        if (!std::filesystem::is_regular_file(status) || !read_regular_file(destination, static_cast<uint64_t>(content.size()), existing) ||
+            existing.size() != content.size() || !std::equal(existing.begin(), existing.end(), content.begin())) return false;
+        return true;
+    }
+    if (error && error != std::errc::no_such_file_or_directory) return false;
+    if (!native_stage_quota_allows(directory, static_cast<uint64_t>(content.size()))) return false;
+    const auto temporary = directory / ("runwaymp-" + hash + "." + std::to_string(GetCurrentProcessId()) + "." + std::to_string(GetTickCount64()) + ".tmp");
+    TempFile file(temporary);
+    if (!file.valid() || content.size() > static_cast<size_t>(std::numeric_limits<DWORD>::max()) || !file.write(content.data(), static_cast<DWORD>(content.size()))) return false;
+    return file.commit_new(destination);
+}
 
 bool cache_quota_allows(const std::filesystem::path& root, const std::filesystem::path& final, uint64_t incoming_bytes) {
     uint64_t total{};
@@ -131,7 +257,7 @@ bool cache_quota_allows(const std::filesystem::path& root, const std::filesystem
         const auto status = entry.symlink_status(error);
         if (error || !std::filesystem::is_regular_file(status)) continue;
         const auto filename = entry.path().filename().wstring();
-        if (filename.size() != 69 || filename.substr(64) != L".json") continue;
+        if (filename.size() != 68 || filename.substr(64) != L".csv") continue;
         std::string stem;
         stem.reserve(64);
         for (size_t i = 0; i < 64; ++i) {
@@ -195,6 +321,44 @@ bool ContentCache::plain_json(std::span<const uint8_t> data) {
     return !quoted && depth == 0 && !glz::validate_json(std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
 }
 
+bool ContentCache::valid_level_csv(std::span<const uint8_t> data) {
+    if (data.empty() || data.size() > AbsoluteMaxBytes || data.size() > static_cast<size_t>(INT_MAX) ||
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()), nullptr, 0) <= 0) return false;
+    const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+    bool metadata{}, vectors{}, deleter{}, start{}, finish{}, placeable{};
+    size_t line_start{};
+    for (size_t cursor = 0; cursor <= text.size(); ++cursor) {
+        if (cursor != text.size() && text[cursor] != '\n') continue;
+        std::string_view line = text.substr(line_start, cursor - line_start);
+        line_start = cursor + 1;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.empty()) continue;
+        if (line.size() > 64 * 1024 || line.find('\0') != std::string_view::npos) return false;
+        std::vector<std::string_view> columns;
+        columns.reserve(32);
+        size_t column_start{};
+        for (size_t i = 0; i <= line.size(); ++i) {
+            if (i != line.size() && line[i] != ',') continue;
+            if (columns.size() == 512) return false;
+            columns.push_back(trim(line.substr(column_start, i - column_start)));
+            column_start = i + 1;
+        }
+        const auto kind = columns.empty() ? std::string_view{} : columns.front();
+        if (kind.empty() || kind.size() > 96 || !std::all_of(kind.begin(), kind.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; })) return false;
+        if (kind == "metadata") { metadata = columns.size() >= 3; continue; }
+        if (kind == "VectorVariables") { vectors = columns.size() >= 5; continue; }
+        if (kind == "deleterPoints") { deleter = columns.size() >= 3; continue; }
+        if (kind == "startLine") { start = transform_is_finite(columns); continue; }
+        if (kind == "finishLine") { finish = transform_is_finite(columns); continue; }
+        // Every native placeable observed in the shipped level files begins
+        // with an asset type and has the nine core transform fields. Later
+        // columns are asset-specific and intentionally remain opaque here.
+        if (!transform_is_finite(columns)) return false;
+        placeable = true;
+    }
+    return metadata && vectors && deleter && start && finish && placeable;
+}
+
 std::string ContentCache::sha256_hex(std::span<const uint8_t> data) {
     Sha256 hash;
     return hash.add(data.data(), data.size()) ? hash.finish() : std::string{};
@@ -206,16 +370,31 @@ bool ContentCache::hash_matches(std::span<const uint8_t> data, const std::string
     return actual.size() == expected_sha256.size() && std::equal(actual.begin(), actual.end(), expected_sha256.begin(), [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); });
 }
 
-bool ContentCache::download(uint64_t request_generation, Manifest manifest) {
+bool ContentCache::download(uint64_t request_generation, Manifest manifest, std::filesystem::path native_directory) {
     m_generation.store(request_generation);
     Result bad{request_generation, manifest.sha256};
     if (m_root.empty()) bad.error = "The content cache has no absolute mod directory.";
     else if (!valid_https_url(manifest.download_url)) bad.error = "Approved map download URLs must use HTTPS.";
     else if (!valid_sha256(manifest.sha256)) bad.error = "Approved map content has an invalid SHA-256 hash.";
     else if (!manifest.max_bytes || manifest.max_bytes > AbsoluteMaxBytes) bad.error = "Approved map content exceeds the cache limit.";
+    else if (!native_directory.empty() && !native_directory.is_absolute()) bad.error = "The native level directory must be absolute.";
     if (!bad.error.empty()) { publish(std::move(bad)); return false; }
     std::transform(manifest.sha256.begin(), manifest.sha256.end(), manifest.sha256.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    { std::lock_guard lock(m_mutex); m_pending = Request{request_generation, std::move(manifest)}; }
+    { std::lock_guard lock(m_mutex); m_pending = Request{request_generation, std::move(manifest), {}, std::move(native_directory), Request::Kind::Download}; }
+    m_wake.notify_one();
+    return true;
+}
+
+bool ContentCache::verify_local(uint64_t request_generation, std::filesystem::path absolute_path, Manifest manifest) {
+    m_generation.store(request_generation);
+    Result bad{request_generation, manifest.sha256};
+    if (!absolute_path.is_absolute()) bad.error = "The native level path must be absolute.";
+    else if (_wcsicmp(absolute_path.extension().c_str(), L".csv") != 0) bad.error = "The native level path must name a CSV file.";
+    else if (!valid_sha256(manifest.sha256)) bad.error = "Approved map content has an invalid SHA-256 hash.";
+    else if (!manifest.max_bytes || manifest.max_bytes > AbsoluteMaxBytes) bad.error = "Approved map content exceeds the cache limit.";
+    if (!bad.error.empty()) { publish(std::move(bad)); return false; }
+    std::transform(manifest.sha256.begin(), manifest.sha256.end(), manifest.sha256.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    { std::lock_guard lock(m_mutex); m_pending = Request{request_generation, std::move(manifest), std::move(absolute_path), {}, Request::Kind::VerifyLocal}; }
     m_wake.notify_one();
     return true;
 }
@@ -244,8 +423,22 @@ void ContentCache::run(std::stop_token stop) {
     while (!stop.stop_requested()) {
         std::optional<Request> request;
         { std::unique_lock lock(m_mutex); if (!m_wake.wait(lock, stop, [this] { return m_pending.has_value(); })) return; request = std::move(m_pending); m_pending.reset(); }
-        if (request && current(request->generation)) publish(fetch(*request));
+        if (request && current(request->generation)) publish(request->kind == Request::Kind::Download ? fetch(*request) : verify_local_file(*request));
     }
+}
+
+ContentCache::Result ContentCache::verify_local_file(const Request& request) {
+    Result result{request.generation, request.manifest.sha256};
+    std::vector<uint8_t> content;
+    if (!read_regular_file(request.local_path, request.manifest.max_bytes, content)) {
+        result.error = "The installed campaign level could not be read safely.";
+        return result;
+    }
+    if (!current(request.generation)) return result;
+    if (!valid_level_csv(content)) { result.error = "The installed campaign level is not a supported Neodash CSV map."; return result; }
+    if (!hash_matches(content, request.manifest.sha256)) { result.error = "The installed campaign level did not match its approved SHA-256 hash."; return result; }
+    result.path = result.native_path = request.local_path;
+    return result;
 }
 
 ContentCache::Result ContentCache::fetch(const Request& request) {
@@ -255,15 +448,23 @@ ContentCache::Result ContentCache::fetch(const Request& request) {
     std::error_code ec;
     std::filesystem::create_directories(m_root, ec);
     if (ec || !std::filesystem::is_directory(m_root, ec)) { result.error = "Could not create the mod content cache."; return result; }
-    const auto final = m_root / (request.manifest.sha256 + ".json");
+    const auto final = m_root / (request.manifest.sha256 + ".csv");
     if (std::filesystem::is_regular_file(final, ec)) {
         const auto cached_size = std::filesystem::file_size(final, ec);
         if (ec || cached_size == 0 || cached_size > request.manifest.max_bytes || cached_size > AbsoluteMaxBytes) { result.error = "Cached map content exceeds its approved limit."; return result; }
-        std::ifstream cached(final, std::ios::binary);
-        std::vector<uint8_t> bytes(static_cast<size_t>(cached_size));
-        cached.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        if (!cached || static_cast<size_t>(cached.gcount()) != bytes.size()) { result.error = "Cached map content could not be read safely."; return result; }
-        if (plain_json(bytes) && hash_matches(bytes, request.manifest.sha256)) { result.path = final; return result; }
+        std::vector<uint8_t> bytes;
+        if (!read_regular_file(final, request.manifest.max_bytes, bytes)) { result.error = "Cached map content could not be read safely."; return result; }
+        if (valid_level_csv(bytes) && hash_matches(bytes, request.manifest.sha256)) {
+            result.path = final;
+            if (!request.native_directory.empty()) {
+                if (!current(request.generation)) return Result{request.generation, request.manifest.sha256};
+                if (!stage_native_csv(request.native_directory, request.manifest.sha256, bytes, result.native_path)) {
+                    result.error = "Could not safely stage the verified map for the native level loader.";
+                    return result;
+                }
+            }
+            return result;
+        }
     }
     if (!cache_quota_allows(m_root, final, request.manifest.max_bytes)) { result.error = "The mod content cache is full."; return result; }
     Internet session(WinHttpOpen(L"RunwayMP/2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
@@ -274,7 +475,7 @@ ContentCache::Result ContentCache::fetch(const Request& request) {
     if (!operation) { result.error = "Could not connect to the approved map host."; return result; }
     DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     WinHttpSetOption(operation.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
-    if (!WinHttpSendRequest(operation.get(), L"Accept: application/json\r\n", static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(operation.get(), nullptr)) { result.error = "The approved map host did not respond."; return result; }
+    if (!WinHttpSendRequest(operation.get(), L"Accept: text/csv\r\n", static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(operation.get(), nullptr)) { result.error = "The approved map host did not respond."; return result; }
     DWORD status{}, size = sizeof(status), advertised{};
     WinHttpQueryHeaders(operation.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr);
     size = sizeof(advertised);
@@ -297,8 +498,14 @@ ContentCache::Result ContentCache::fetch(const Request& request) {
     }
     if (!current(request.generation)) return result;
     if (std::chrono::steady_clock::now() >= deadline) { result.error = "The approved map download timed out."; return result; }
-    if (!plain_json(content) || hash.finish() != request.manifest.sha256) { result.error = "Approved map content did not match its SHA-256 hash."; return result; }
+    if (!valid_level_csv(content) || hash.finish() != request.manifest.sha256) { result.error = "Approved map content did not match its SHA-256 hash."; return result; }
     if (!file.commit(final)) { result.error = "Could not install verified map content."; return result; }
     result.path = final;
+    if (!request.native_directory.empty()) {
+        if (!current(request.generation)) return Result{request.generation, request.manifest.sha256};
+        if (!stage_native_csv(request.native_directory, request.manifest.sha256, content, result.native_path)) {
+            result.error = "Could not safely stage the verified map for the native level loader.";
+        }
+    }
     return result;
 }

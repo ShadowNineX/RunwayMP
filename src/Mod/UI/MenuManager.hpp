@@ -38,6 +38,7 @@ private:
     ContentCache m_content;
     uint64_t m_content_generation{};
     std::string m_prepared_manifest;
+    bool m_content_failed{};
     NetworkManager::ApprovedMapMetadata m_approved_metadata;
     std::map<std::string, CatalogMap> m_catalog;
     std::string m_player_id, m_room_id, m_worker_id, m_room_name;
