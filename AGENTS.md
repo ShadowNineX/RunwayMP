@@ -6,6 +6,10 @@ This document captures repository-specific quirks, memory safety guidelines, UMG
 
 ## 1. Game Environment & Paths
 
+- **UE4SS runtime pin**: Use the official `v3.0.1` release only: https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v3.0.1 (source commit `d935b5b23bac03b65c14ae38382b02007204cc2e`). Do not advance the SDK to main or an experimental build without an explicit user request.
+- **Runtime ownership**: RunwayMP packaging, deployment and dev tasks must never copy or replace `UE4SS.dll` or proxy DLLs such as `dwmapi.dll`. The user installs the pinned official runtime separately. Build the C++ mod against the matching release SDK/import library; do not claim ABI compatibility from a build against newer headers.
+- **Lua target**: Target only v3.0.1 APIs, with no version detection or fallback branches. `LoopInGameThreadWithDelay` and `CancelDelayedAction` are unavailable. For startup retries use `LoopAsync`, schedule UObject operations with `ExecuteInGameThread`, and return `true` to stop after verification or timeout. Keep CustomServer code outside this multiplayer repository.
+
 - **Game Executable**: `G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\Runway-Win64-Shipping.exe`
 - **Root Launcher**: `G:\SteamLibrary\steamapps\common\Neodash\Runway.exe`
 - **Steam App ID**: `1514950`

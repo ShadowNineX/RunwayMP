@@ -12,7 +12,7 @@ The backend adds a master role for authenticated identity, directory, parties, r
 
 ## Build and client packaging
 
-Requires the existing xmake/MSVC/RE-UE4SS/ENet toolchain. Go is needed to build the operator services, not to package a client.
+Requires the xmake/MSVC/ENet toolchain and the SDK matching the official [UE4SS v3.0.1 release](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v3.0.1), pinned to source commit `d935b5b23bac03b65c14ae38382b02007204cc2e`. Development builds from main are unsupported. Go is needed to build the operator services, not to package a client.
 
 ```powershell
 ./tools/package.ps1
@@ -23,6 +23,10 @@ Requires the existing xmake/MSVC/RE-UE4SS/ENet toolchain. Go is needed to build 
 The distributable tree is `dist/client/Mods/RunwayMP`. It contains the client DLLs, enabled marker and `client.json`; it does not include a Go server or Steam verifier helper. Replaced installation files are backed up by the installer. Existing `client.json` is preserved; the package default only seeds a new installation. Fully restart Neodash after updates; do not hot-reload the DLL during gameplay.
 
 Provision `client.json` with the operated HTTPS master URL. The checked-in configuration deliberately leaves it blank. `allow_loopback_http` is only for explicitly configured local development. Never ship private keys, Steam server credentials or operator binaries in the client package.
+
+Install the official UE4SS v3.0.1 runtime separately. RunwayMP's installer and `task dev` never copy `UE4SS.dll` or `dwmapi.dll`; they also preserve UE4SS settings unless a graphics override is explicitly requested. A C++ mod compiled against a newer UE4SS SDK must be rebuilt against the pinned release before use.
+
+**Native v3.0.1 port is not complete.** The current C++ integration still uses newer engine-tick, callback-lifetime and original-call-suppression APIs absent from v3.0.1. The SDK pin does not make previously built multiplayer DLLs compatible. These hooks must be redesigned without weakening managed race or leaderboard protections before a working v3.0.1 client can be packaged. Do not move the submodule back to main to bypass this work.
 
 ## Operator services
 

@@ -61,7 +61,7 @@ tasks:
       - cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -File tools/package.ps1'
 
   deploy:
-    desc: Copy built UE4SS and RunwayMP files to the game folder.
+    desc: Install RunwayMP only; preserve the separately installed UE4SS v3.0.1 runtime.
     deps: [package]
     cmds:
       - cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -File tools/install.ps1'

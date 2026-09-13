@@ -1,6 +1,6 @@
 param(
     [string]$GameDirectory = 'G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64',
-    [ValidateSet('dx11', 'opengl', 'keep')][string]$GraphicsAPI = 'dx11'
+    [ValidateSet('dx11', 'opengl', 'keep')][string]$GraphicsAPI = 'keep'
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
@@ -12,8 +12,6 @@ if (Get-Process -Name Runway-Win64-Shipping -ErrorAction SilentlyContinue) {
     throw 'Close Neodash before installing; no process was stopped.'
 }
 $sources = @{
-    'UE4SS.dll' = 'Binaries\Game__Shipping__Win64\UE4SS\UE4SS.dll'
-    'dwmapi.dll' = 'Binaries\Game__Shipping__Win64\proxy\dwmapi.dll'
     'Mods\RunwayMP\dlls\main.dll' = 'dist\client\Mods\RunwayMP\dlls\main.dll'
     'Mods\RunwayMP\client.json' = 'dist\client\Mods\RunwayMP\client.json'
 }

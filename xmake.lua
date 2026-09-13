@@ -3,59 +3,74 @@ set_xmakever("2.9.3")
 -- Global definitions and compiler flags for Windows / MSVC
 add_defines("WINVER=0x0A00", "_WIN32_WINNT=0x0A00", "WIN32", "_WINDOWS")
 add_cxflags("/utf-8")
+-- The public v3.0.1 DLL and the mod must use the same release CRT.
+set_runtimes("MD")
 
 -- Local fixes for PolyHook's Unreal macro conflicts and raw_pdb's missing install target.
 -- Glaze uses the standard xmake repository.
 add_repositories("local-repo tools/xmake-packages")
 
--- Include RE-UE4SS submodule (SDK remains untouched)
-includes("SDK/RE-UE4SS")
+-- RunwayMP targets exactly the public UE4SS v3.0.1 release source.  The
+-- runtime DLL is deliberately not part of this project or its package: users
+-- install the official UE4SS release themselves.
+local ue4ss_root = "SDK/RE-UE4SS"
+local ue4ss_commit = "d935b5b23bac03b65c14ae38382b02007204cc2e"
+local ue4ss_build_dir = "build/ue4ss-v3.0.1"
+local ue4ss_lib_dir = path.join(ue4ss_build_dir, "Output/Game__Shipping__Win64/bin")
+local function runway_runtime()
+    -- The official v3.0.1 release runtime always uses the dynamic release CRT.
+    return "MD"
+end
 
--- Override glaze version to v6.4.0 required by UE4SS
-add_requires("glaze v6.4.0", { override = true, configs = { runtimes = get_mode_runtimes() } })
+if not os.isdir(ue4ss_root) then
+    raise("Missing UE4SS submodule. Run: git submodule update --init --recursive")
+end
+
+-- JSON version used by RunwayMP's client and operator helper.
+add_requires("glaze v6.4.0", { override = true, configs = { runtimes = runway_runtime() } })
 
 -- Dependencies
-add_requires("enet", { configs = { runtimes = get_mode_runtimes() } })
+add_requires("enet", { configs = { runtimes = runway_runtime() } })
 
--- Target dependency fixes for RE-UE4SS internal targets
-target("SinglePassSigScanner")
-    add_deps("Helpers")
-
--- Upstream currently generates its built-in SDK backend only in CMake.
--- Mirror that step here, keeping generated files outside the submodule.
-rule("runway.ue4ss_builtin_backend")
-    on_load(function (target)
-        target:add("includedirs", path.join(target:autogendir(), "backend"))
-    end)
-    before_build(function (target)
-        local root = get_config("ue4ssRoot")
-        local template = io.readfile(path.join(root, "UE4SS/include/SDKGenerator/BuiltinSDKBackend.hpp.in"))
-        local backend = io.readfile(path.join(root, "assets/UE4SS_SDK_Backends/UE4SS.json"))
-        local content = template:gsub("@UE4SS_SDK_BACKEND_JSON@", function () return backend end)
-        local output = path.join(target:autogendir(), "backend/SDKGenerator/BuiltinSDKBackend.hpp")
-        if not os.isfile(output) or io.readfile(output) ~= content then
-            os.mkdir(path.directory(output))
-            io.writefile(output, content)
+-- v3.0.1 predates UE4SS's xmake build. Derive an import library from the
+-- checksum-verified official runtime when necessary. This never copies
+-- UE4SS.dll into dist or a game.
+target("UE4SSSdk")
+    set_kind("phony")
+    set_default(false)
+    before_build(function ()
+        local current = os.iorunv("git", {"-C", ue4ss_root, "rev-parse", "HEAD"}):trim()
+        if current ~= ue4ss_commit then
+            raise("UE4SS SDK must be pinned to v3.0.1 (" .. ue4ss_commit .. "), found " .. current)
         end
-    end)
-rule_end()
 
-target("UE4SS")
-    -- Reopening a target from the parent scope drops inherited SDK rules;
-    -- retain its dependency exports, compiler flags and output directory.
-    add_rules("ue4ss.core", "runway.ue4ss_builtin_backend")
+        os.vrunv("pwsh", {
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            path.join(os.projectdir(), "tools", "build-ue4ss-sdk.ps1"),
+        })
+    end)
 
 -- RunwayMP Mod Target
 target("RunwayMP")
-    add_rules("ue4ss.mod")
+    set_kind("shared")
+    set_languages("cxx23")
+    add_deps("UE4SSSdk")
     add_packages("enet", "glaze")
-    add_links("ws2_32", "winmm", "winhttp", "bcrypt")
+    add_links("UE4SS", "ws2_32", "winmm", "winhttp", "bcrypt")
+    add_linkdirs(ue4ss_lib_dir)
 
     add_includedirs("src")
     add_includedirs("SDK/Runway-CXX-Headers")
-    add_includedirs("SDK/RE-UE4SS/UE4SS/include")
+    add_includedirs(path.join(ue4ss_root, "UE4SS/include"))
+    add_includedirs(path.join(ue4ss_root, "UE4SS/generated_include"))
+    -- UE4SS v3.0.1's public GUI headers include TextEditor.h. It is supplied
+    -- by the tag's CMake FetchContent graph and remains a build-only cache.
+    add_includedirs("build/ue4ss-v3.0.1-vs18/_deps/imguitextedit-src")
+    add_includedirs("build/ue4ss-v3.0.1-vs18/_deps/imgui-src")
     add_includedirs("SDK/RE-UE4SS/deps/first/DynamicOutput/include")
     add_includedirs("SDK/RE-UE4SS/deps/first/File/include")
+    add_includedirs("SDK/RE-UE4SS/deps/first/Constructs/include")
+    add_includedirs("SDK/RE-UE4SS/deps/first/Function/include")
     add_includedirs("SDK/RE-UE4SS/deps/first/Helpers/include")
     add_includedirs("SDK/RE-UE4SS/deps/first/Input/include")
     add_includedirs("SDK/RE-UE4SS/deps/first/JSON/include")
