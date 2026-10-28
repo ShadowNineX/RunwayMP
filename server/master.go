@@ -8,8 +8,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ShadowNine/runwaymp/platform"
@@ -21,9 +23,23 @@ func runMaster(config ServerConfig) error {
 	if err != nil {
 		return err
 	}
-	catalog, err := loadApprovedCatalog(config.CatalogPath)
+	catalog, err := loadApprovedCatalogWithPolicy(config.CatalogPath, config.LocalDevAuth)
 	if err != nil {
 		return err
+	}
+	origin, err := masterContentOrigin(config)
+	if err != nil {
+		return err
+	}
+	if err := validateOwnedContentRoute(catalog, config.ContentDir, origin); err != nil {
+		return err
+	}
+	var content http.Handler
+	if strings.TrimSpace(config.ContentDir) != "" {
+		content, err = newApprovedContentHandler(config.ContentDir, catalog, config.ContentBudgetBytes)
+		if err != nil {
+			return fmt.Errorf("load approved content: %w", err)
+		}
 	}
 	if config.LocalDevAuth {
 		host, _, splitErr := net.SplitHostPort(config.HTTPAddress)
@@ -43,9 +59,9 @@ func runMaster(config ServerConfig) error {
 	if config.LocalDevAuth {
 		verifier = steamauth.LocalDevVerifier{}
 	}
-	control := platform.New(platform.Config{Region: "eu", MaxRooms: config.MaxRooms, Catalog: catalog, Verifier: verifier, Workers: pool, AdmissionKey: key, MaxConcurrentAuth: 8})
+	control := platform.New(platform.Config{Region: "eu", MaxRooms: config.MaxRooms, Catalog: catalog, Verifier: verifier, Workers: pool, AdmissionKey: key, MaxConcurrentAuth: 8, AllowLoopbackContent: config.LocalDevAuth})
 	pool.setPlatform(control)
-	server := &http.Server{Addr: config.HTTPAddress, Handler: control.Handler(), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
+	server := &http.Server{Addr: config.HTTPAddress, Handler: masterHandler(control.Handler(), content), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: masterWriteTimeout(content), IdleTimeout: 30 * time.Second}
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
@@ -67,6 +83,67 @@ func runMaster(config ServerConfig) error {
 		return errors.New("public master control API requires TLS; use a loopback reverse proxy or configure --tls-cert and --tls-key")
 	}
 	return server.ListenAndServe()
+}
+
+func masterWriteTimeout(content http.Handler) time.Duration {
+	if content != nil {
+		return 90 * time.Second
+	}
+	return 15 * time.Second
+}
+
+// validateOwnedContentRoute prevents an operator catalog from advertising the
+// master's reserved route when its immutable content cache is disabled. Other
+// HTTPS origins and paths remain valid for externally hosted content.
+func validateOwnedContentRoute(catalog []platform.MapRevision, contentDir string, origin string) error {
+	if strings.TrimSpace(contentDir) != "" {
+		return nil
+	}
+	for _, revision := range catalog {
+		if !revision.CustomContent {
+			continue
+		}
+		downloadURL, err := url.Parse(revision.DownloadURL)
+		if err == nil && origin != "" && normalizedOrigin(downloadURL) == origin && strings.HasPrefix(downloadURL.Path, "/v1/content/") {
+			return fmt.Errorf("master requires --content-dir for owned content route %q@%q", revision.ID, revision.Revision)
+		}
+	}
+	return nil
+}
+
+func normalizedOrigin(value *url.URL) string {
+	port := value.Port()
+	if port == "" {
+		if value.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return value.Scheme + "://" + net.JoinHostPort(strings.ToLower(value.Hostname()), port)
+}
+
+// Public origins behind proxies cannot be inferred from a bind address.
+// Local development has one explicit literal loopback HTTP origin.
+func masterContentOrigin(config ServerConfig) (string, error) {
+	value := strings.TrimSpace(config.ContentOrigin)
+	if value == "" {
+		if !config.LocalDevAuth {
+			return "", nil
+		}
+		value = "http://" + config.HTTPAddress
+	}
+	origin, err := url.Parse(value)
+	if err != nil || len(value) > 2048 || origin.Host == "" || origin.User != nil || origin.RawQuery != "" || origin.Fragment != "" || (origin.Path != "" && origin.Path != "/") || origin.Port() == "0" {
+		return "", errors.New("content origin must be a root HTTPS origin or a literal loopback development origin")
+	}
+	if origin.Scheme != "https" {
+		ip := net.ParseIP(origin.Hostname())
+		if !config.LocalDevAuth || origin.Scheme != "http" || ip == nil || !ip.IsLoopback() {
+			return "", errors.New("HTTP content origins require local development and a literal loopback IP")
+		}
+	}
+	return normalizedOrigin(origin), nil
 }
 func readPrivateKey(path string) ([]byte, error) {
 	if strings.TrimSpace(path) == "" {
@@ -90,6 +167,10 @@ func readPrivateKey(path string) ([]byte, error) {
 	return data, nil
 }
 func loadApprovedCatalog(path string) ([]platform.MapRevision, error) {
+	return loadApprovedCatalogWithPolicy(path, false)
+}
+
+func loadApprovedCatalogWithPolicy(path string, allowLoopbackContent bool) ([]platform.MapRevision, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("master requires --catalog")
 	}
@@ -97,8 +178,8 @@ func loadApprovedCatalog(path string) ([]platform.MapRevision, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read catalog: %w", err)
 	}
-	if info.Size() < 2 || info.Size() > 1<<20 {
-		return nil, errors.New("catalog must be between 2 bytes and 1 MiB")
+	if info.Size() < 2 || info.Size() > 16<<20 {
+		return nil, errors.New("catalog must be between 2 bytes and 16 MiB")
 	}
 	file, err := os.Open(path)
 	if err != nil {
@@ -106,7 +187,7 @@ func loadApprovedCatalog(path string) ([]platform.MapRevision, error) {
 	}
 	defer file.Close()
 	var catalog []platform.MapRevision
-	d := json.NewDecoder(io.LimitReader(file, 1<<20))
+	d := json.NewDecoder(io.LimitReader(file, 16<<20+1))
 	d.DisallowUnknownFields()
 	if err = d.Decode(&catalog); err != nil || len(catalog) == 0 {
 		if err == nil {
@@ -114,7 +195,19 @@ func loadApprovedCatalog(path string) ([]platform.MapRevision, error) {
 		}
 		return nil, fmt.Errorf("invalid approved catalog: %w", err)
 	}
-	if err = platform.ValidateCatalog(catalog); err != nil {
+	var trailing any
+	if err = d.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("trailing JSON value")
+		}
+		return nil, fmt.Errorf("invalid approved catalog: %w", err)
+	}
+	if allowLoopbackContent {
+		err = platform.ValidateCatalogForLocalDev(catalog)
+	} else {
+		err = platform.ValidateCatalog(catalog)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("invalid approved catalog: %w", err)
 	}
 	return catalog, nil
@@ -136,7 +229,6 @@ func runWorker(_ ServerConfig) error {
 	if err != nil {
 		return err
 	}
-	defer enet.Close()
 	guard := platform.NewAdmissionReplayGuard()
 	validator := func(token string) (string, error) {
 		claims, err := platform.ValidateWorkerAdmission(boot.AdmissionKey, token, boot.RoomID, boot.WorkerID, time.Now())
@@ -155,7 +247,14 @@ func runWorker(_ ServerConfig) error {
 	if err = enet.ConfigureManaged(managed, validator, commit); err != nil {
 		return err
 	}
+	enet.Start()
+	listener, err := listenWorkerControl(enet, boot)
+	if err != nil {
+		enet.Close()
+		return err
+	}
 	snapshots := make(chan platform.WorkerSnapshot, 8)
+	snapshotDone := make(chan struct{})
 	enet.SetManagedReporter(func(phase matchPhase, round uint32, deadline time.Time, mapID string) {
 		deadlineMS := uint64(0)
 		if !deadline.IsZero() {
@@ -168,21 +267,51 @@ func runWorker(_ ServerConfig) error {
 		}
 	})
 	go func() {
+		defer close(snapshotDone)
 		for snapshot := range snapshots {
 			_ = postInternal(context.Background(), boot.MasterURL, boot.MasterSecret, "/internal/snapshot", map[string]interface{}{"room_id": boot.RoomID, "snapshot": snapshot})
 		}
 	}()
-	enet.Start()
-	listener, err := listenWorkerControl(enet, boot)
-	if err != nil {
-		return err
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			_ = listener.Close()
+			enet.Close()
+			close(snapshots)
+		})
 	}
-	defer listener.Close()
+	defer func() {
+		shutdown()
+		<-snapshotDone
+	}()
 	ready := workerReady{ControlURL: "http://" + listener.Addr().String(), Endpoint: boot.Config.AdvertiseHost + ":" + fmt.Sprint(boot.Config.ENetPort), InstanceID: boot.WorkerID}
 	if err = json.NewEncoder(os.Stdout).Encode(ready); err != nil {
 		return err
 	}
-	return http.Serve(listener, workerControlHandler(enet, boot))
+	ownerGone := make(chan struct{})
+	go func() {
+		// The bootstrap document is the only accepted stdin data. Draining the
+		// remainder lets the parent-held pipe become a lifetime lease without
+		// interpreting any later bytes.
+		_, _ = io.Copy(io.Discard, io.MultiReader(decoder.Buffered(), os.Stdin))
+		close(ownerGone)
+	}()
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- http.Serve(listener, workerControlHandler(enet, boot)) }()
+	select {
+	case <-ownerGone:
+		shutdown()
+		err = <-serveDone
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		return err
+	case err = <-serveDone:
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		return err
+	}
 }
 func platformPhase(phase matchPhase) string {
 	switch phase {

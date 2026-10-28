@@ -38,6 +38,7 @@ type workerPool struct {
 }
 type workerProcess struct {
 	command     *exec.Cmd
+	stdin       io.Closer
 	assignment  platform.WorkerAssignment
 	controlURL  string
 	secret      string
@@ -45,6 +46,9 @@ type workerProcess struct {
 	published   bool
 	done        chan error
 }
+
+const workerShutdownGrace = 2 * time.Second
+
 type workerBootstrap struct {
 	Config       ServerConfig          `json:"config"`
 	RoomID       string                `json:"room_id"`
@@ -96,10 +100,7 @@ func (p *workerPool) Close() error {
 	p.workers = map[string]*workerProcess{}
 	p.mu.Unlock()
 	for _, w := range list {
-		if w.command.Process != nil {
-			_ = w.command.Process.Kill()
-		}
-		<-w.done
+		_ = stopWorker(w)
 	}
 	return p.server.Close()
 }
@@ -139,6 +140,7 @@ func (p *workerPool) Allocate(ctx context.Context, roomID string, settings platf
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		decrementAllocating()
 		return platform.WorkerAssignment{}, err
 	}
@@ -150,18 +152,22 @@ func (p *workerPool) Allocate(ctx context.Context, roomID string, settings platf
 	childConfig.AdvertiseHost = p.advertiseIP
 	boot := workerBootstrap{Config: childConfig, RoomID: roomID, WorkerID: workerID, Settings: settings, AdmissionKey: p.key, MasterURL: p.controlURL, MasterSecret: p.secret}
 	if err = cmd.Start(); err != nil {
+		_ = stdin.Close()
 		decrementAllocating()
 		return platform.WorkerAssignment{}, err
 	}
 	processDone := make(chan error, 1)
 	go func() { processDone <- cmd.Wait() }()
+	worker := &workerProcess{command: cmd, stdin: stdin, processDone: processDone, done: make(chan error, 1)}
 	if err = json.NewEncoder(stdin).Encode(boot); err != nil {
-		_ = cmd.Process.Kill()
+		_ = stdin.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 		<-processDone
 		decrementAllocating()
 		return platform.WorkerAssignment{}, err
 	}
-	_ = stdin.Close()
 	var ready workerReady
 	done := make(chan error, 1)
 	go func() { done <- json.NewDecoder(io.LimitReader(stdout, 4096)).Decode(&ready) }()
@@ -173,6 +179,7 @@ func (p *workerPool) Allocate(ctx context.Context, roomID string, settings platf
 		err = ctx.Err()
 	}
 	if err != nil || ready.ControlURL == "" || ready.InstanceID != workerID {
+		_ = stdin.Close()
 		_ = cmd.Process.Kill()
 		<-processDone
 		decrementAllocating()
@@ -183,6 +190,7 @@ func (p *workerPool) Allocate(ctx context.Context, roomID string, settings platf
 	}
 	select {
 	case err = <-processDone:
+		_ = stdin.Close()
 		decrementAllocating()
 		if err == nil {
 			err = errors.New("worker exited during startup")
@@ -193,7 +201,9 @@ func (p *workerPool) Allocate(ctx context.Context, roomID string, settings platf
 	a := platform.WorkerAssignment{Endpoint: ready.Endpoint, IP: p.advertiseIP, Port: port, InstanceID: workerID}
 	p.mu.Lock()
 	p.allocating--
-	worker := &workerProcess{command: cmd, assignment: a, controlURL: ready.ControlURL, secret: p.secret, processDone: processDone, done: make(chan error, 1)}
+	worker.assignment = a
+	worker.controlURL = ready.ControlURL
+	worker.secret = p.secret
 	p.workers[roomID] = worker
 	p.mu.Unlock()
 	go p.monitor(roomID, worker)
@@ -262,15 +272,30 @@ func (p *workerPool) Release(_ context.Context, roomID string) error {
 	if w == nil {
 		return nil
 	}
-	if w.command.Process != nil {
-		_ = w.command.Process.Kill()
-	}
-	err := <-w.done
+	err := stopWorker(w)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		return nil
 	}
 	return err
+}
+
+// stopWorker first closes the parent-owned stdin lease. A worker treats EOF on
+// that trusted bootstrap stream as loss of its owner and shuts down cleanly.
+// Killing remains a bounded fallback for a wedged worker.
+func stopWorker(w *workerProcess) error {
+	if w.stdin != nil {
+		_ = w.stdin.Close()
+	}
+	select {
+	case err := <-w.done:
+		return err
+	case <-time.After(workerShutdownGrace):
+	}
+	if w.command.Process != nil {
+		_ = w.command.Process.Kill()
+	}
+	return <-w.done
 }
 func (p *workerPool) Command(ctx context.Context, roomID string, command platform.WorkerCommand) error {
 	p.mu.Lock()

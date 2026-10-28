@@ -1,7 +1,13 @@
 [CmdletBinding(DefaultParameterSetName = 'Status')]
 param(
+    [string]$StateDirectory,
     [Parameter(Mandatory, ParameterSetName = 'Start')]
     [string]$CatalogPath,
+    [Parameter(ParameterSetName = 'Start')]
+    [string]$ContentDirectory,
+    [Parameter(ParameterSetName = 'Start')]
+    [ValidateScript({ $_ -gt 0 })]
+    [long]$ContentBudgetBytes = 1073741824,
     [Parameter(ParameterSetName = 'Start')]
     [string]$SteamApiPath,
     [Parameter(Mandatory, ParameterSetName = 'Start')]
@@ -27,7 +33,7 @@ $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $serverDirectory = Join-Path $projectRoot 'server'
-$stateDirectory = Join-Path $projectRoot 'dist\platform-local'
+$stateDirectory = if ($StateDirectory) { [IO.Path]::GetFullPath($StateDirectory) } else { Join-Path $projectRoot 'dist\platform-local' }
 $stateFile = Join-Path $stateDirectory 'master-state.json'
 $operatorPath = Join-Path $stateDirectory 'runwaymp.exe'
 $helperPath = Join-Path $stateDirectory 'SteamAuthHelper.exe'
@@ -147,14 +153,8 @@ function New-AdmissionKeyIfMissing {
 }
 
 function Find-BuiltHelper {
-    $show = ((& xmake show -t SteamAuthHelper 2>&1 | ForEach-Object { "$_" }) -join "`n")
-    # xmake colors its target information even when output is redirected.
-    $plain = [regex]::Replace($show, "`e\[[0-?]*[ -/]*[@-~]", '')
-    $match = [regex]::Match($plain, '(?m)^\s*targetfile\s*:\s*(.+?)\s*$')
-    if (!$match.Success) { throw 'Could not read the SteamAuthHelper targetfile from xmake.' }
-    $target = $match.Groups[1].Value.Trim()
-    if (![IO.Path]::IsPathRooted($target)) { $target = Join-Path $projectRoot $target }
-    if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw "xmake reported a missing SteamAuthHelper target: $target" }
+    $target = Join-Path $projectRoot 'target\release\steam_auth_helper.exe'
+    if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw "Cargo did not produce the Steam helper: $target" }
     return (Resolve-Path -LiteralPath $target).Path
 }
 
@@ -174,6 +174,11 @@ if ($PSCmdlet.ParameterSetName -eq 'Status') {
 $catalog = (Resolve-Path -LiteralPath $CatalogPath -ErrorAction Stop).Path
 if (!(Test-Path -LiteralPath $catalog -PathType Leaf)) { throw "CatalogPath does not name a file: $CatalogPath" }
 if ((Get-Item -LiteralPath $catalog).Length -lt 2) { throw "CatalogPath is empty: $catalog" }
+$contentDirectoryPath = ''
+if ($ContentDirectory) {
+    $contentDirectoryPath = (Resolve-Path -LiteralPath $ContentDirectory -ErrorAction Stop).Path
+    if (!(Test-Path -LiteralPath $contentDirectoryPath -PathType Container)) { throw 'ContentDirectory must name an existing directory.' }
+}
 if ($WorkerBasePort + $MaxRooms - 1 -gt 65535) { throw 'WorkerBasePort plus MaxRooms exceeds the UDP port range.' }
 
 $existing = Read-State
@@ -206,7 +211,7 @@ try {
 if (!$LocalDevAuth) {
     Push-Location $projectRoot
     try {
-        & xmake build SteamAuthHelper
+        & cargo build --locked --release --bin steam_auth_helper
         if ($LASTEXITCODE -ne 0) { throw 'SteamAuthHelper build failed.' }
     } finally { Pop-Location }
     Copy-Item -LiteralPath (Find-BuiltHelper) -Destination $helperPath -Force
@@ -230,6 +235,10 @@ $arguments = @(
     '--max-rooms', "$MaxRooms"
 )
 if ($LocalDevAuth) { $arguments += '--local-dev-auth' }
+if ($contentDirectoryPath) {
+    $arguments += "--content-dir=$(Quote-CommandValue $contentDirectoryPath)"
+    $arguments += "--content-budget-bytes=$ContentBudgetBytes"
+}
 
 $previousSteamApi = $env:RUNWAYMP_STEAM_API_DLL
 try {
@@ -254,6 +263,8 @@ $state = [ordered]@{
     worker_base_port = $WorkerBasePort
     worker_last_port = $WorkerBasePort + $MaxRooms - 1
     catalog = $catalog
+    content_directory = $contentDirectoryPath
+    content_budget_bytes = $ContentBudgetBytes
     steam_api = $steamApi
     local_dev_auth = [bool]$LocalDevAuth
     stdout_log = $stdoutLog

@@ -20,7 +20,7 @@ func newRootCommand(run func(ServerConfig) error) *cobra.Command {
 		RunE: func(command *cobra.Command, _ []string) error {
 			loader := newConfigLoader()
 			bindings := map[string]string{
-				"role": "role", "catalog_path": "catalog", "steam_helper_path": "steam-helper", "local_dev_auth": "local-dev-auth", "admission_key_path": "admission-key-file", "max_rooms": "max-rooms", "worker_base_port": "worker-base-port", "advertise_host": "advertise-host", "tls_cert_path": "tls-cert", "tls_key_path": "tls-key",
+				"role": "role", "catalog_path": "catalog", "content_dir": "content-dir", "content_origin": "content-origin", "content_budget_bytes": "content-budget-bytes", "steam_helper_path": "steam-helper", "local_dev_auth": "local-dev-auth", "admission_key_path": "admission-key-file", "max_rooms": "max-rooms", "worker_base_port": "worker-base-port", "advertise_host": "advertise-host", "tls_cert_path": "tls-cert", "tls_key_path": "tls-key",
 				"enet_port":         "enet-port",
 				"http_address":      "http-address",
 				"server_name":       "name",
@@ -49,6 +49,9 @@ func newRootCommand(run func(ServerConfig) error) *cobra.Command {
 		"TOML configuration file (missing default file is allowed; empty disables it)")
 	command.Flags().String("role", defaults.Role, "server role: relay, master, or worker")
 	command.Flags().String("catalog", defaults.CatalogPath, "operator-approved catalog JSON (master only)")
+	command.Flags().String("content-dir", defaults.ContentDir, "directory of SHA-256-named approved custom content (master only)")
+	command.Flags().String("content-origin", defaults.ContentOrigin, "public root origin of this master content endpoint (optional behind HTTPS proxy)")
+	command.Flags().Int64("content-budget-bytes", defaults.ContentBudgetBytes, "maximum bytes cached for approved custom content (master only)")
 	command.Flags().String("steam-helper", defaults.SteamHelperPath, "native Steam ticket verifier helper (master only)")
 	command.Flags().Bool("local-dev-auth", false, "enable synthetic per-process authentication for loopback development only")
 	command.Flags().String("admission-key-file", defaults.AdmissionKeyPath, "32+ byte private admission key file (master only)")

@@ -1,8 +1,12 @@
 # Build & Package directories
 build/
+target/
+rust-cargo-home/
 build*/
 out/
 bin/
+!src/bin/
+!src/bin/*.rs
 dist/
 .cache/
 .gocache/
@@ -13,7 +17,9 @@ Binaries/
 Intermediates/
 
 # IDE / Editor configuration
-.vscode/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
 .vs/
 .idea/
 .fallow/

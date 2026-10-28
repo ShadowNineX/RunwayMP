@@ -1,5 +1,67 @@
 # Native multiplayer menu regression checks
 
+## Rust client verification (2026-10-28)
+
+Computer Use exercised the installed Rust client against the user's official
+UE4SS v3.0.1 (`d935b5b`) runtime. The runtime, proxy, UE4SS settings and existing
+client configuration were hashed before and after installation and preserved.
+All 99 UE4SS symbols imported by the tested client exist in the installed DLL.
+
+The missing main-menu entry was reproduced and traced to two bridge defects:
+case-sensitive string property lookup disagreed with Unreal FName identity, and
+the pinned SDK rejects live weak objects whose native serial is still zero.
+The checked bridge now uses FName matching and a deletion-listener-backed
+generation identity for those objects. Main-menu discovery and injection were
+observed succeeding in the real game.
+
+Verified with the Rust renderer:
+
+- All eight main-menu entries fit at 640x360. Multiplayer opens on one click;
+  Back restores the stock menu; native Settings still opens and closes.
+- Loading campaign 1-01, resetting, pausing and returning to the main menu
+  reconstructs one Multiplayer entry without accumulating a layout offset.
+- The Impeccable layout pass preserves the cooked cyan banner brush and Jura
+  font, gives action buttons consistent dimensions, wraps information text,
+  keeps section headings separate, and leaves Back/Leave outside the scrollers.
+  Browser and lobby were checked at 640x360 and a maximized desktop window.
+- Two fresh game clients authenticated with local development identities.
+  Client one created a lobby and made it public; client two found it and joined.
+  Both showed 2/8 players, the same map and Retry rules. Enter toggled Ready.
+  Leaving on client two restored its browser and updated the host to 1/8.
+
+Native testing also found incorrect explicit keyboard-navigation parameter
+names and dispatch of disabled actions. Disabled delegate dispatch is now
+revoked and was checked in-game; the final build applies navigation links only
+after viewport construction and removes duplicate outer-widget focus stops.
+The final installed build passed native keyboard confirmation after the user
+dismissed a Windows Security firewall prompt. Down skipped disabled Start;
+Enter changed Retry to One Life; Tab and Enter restored Retry. Ready/Unready
+changed the available focus targets, and three Down presses from Ready with
+Start disabled reached Leave; Enter returned to the browser. Clicking disabled
+Start did not dispatch. No security dialog was automated.
+
+A fresh browser also passed without the previous false pending-request error.
+Held-request regressions cover the slower case where a periodic poll expires
+while directory/me requests are queued or active. Background reads retain
+their scheduled deadline; mutation responses still reconcile immediately.
+
+This is menu and room-lifecycle evidence, not completed race acceptance.
+The local diagnostic map still lacks reviewed playable metadata. No two-client
+native race, finish/replay, physical controller test, or all-map qualification
+has passed. The native cooked font also lacks some decorative Steam-name
+glyphs. The smaller-window checks cover the game's 16:9 DPI layout; extremely
+narrow windows still scale the panel rather than switch to a stacked layout.
+
+Local evidence is retained in `build/prototype/native-before-ui-polish.log`,
+`native-ui-two-clients.log`, `menu-startup-abi.json`, and
+`impeccable-installation.json`. `native-menu-verification.json` records each
+tested DLL and the passed final keyboard confirmation; the corresponding
+native log is `native-ui-final-keyboard.log`.
+The automated report retains a bare Go compiler failure and its successful
+catalog retry; the later native checks also passed.
+The historical sections below describe the
+C++ predecessor and must not be used as Rust race qualification.
+
 ## Panel replacement (2026-09-13)
 
 The banner-only overlay has been replaced by a single native UMG panel. The
@@ -29,22 +91,23 @@ Check the current panel rather than the historical banner paging below:
   and align clicks with the scaled controls. Return to the native menu and verify
   Settings still works.
 
-`xmake run NativeMenuTextTests` covers Unicode truncation, malformed UTF-8 and
+`cargo test --locked ui::text::tests` covers Unicode truncation, malformed UTF-8 and
 line-separator normalization. It does not prove font glyph coverage or rendering.
 
 Run against the packaged mod and its matching UE4SS DLL in Neodash. Close the
-game before using `tools/install.ps1`; do not hot-reload the C++ mod. UObject
+game before using `tools/install.ps1`; do not hot-reload the mod. UObject
 cleanup from a mod destructor is not safe, and live unload is unsupported.
 
 ## Startup and input
 
 1. Start a fresh game and reach the main menu. All eight entries, including
    MULTIPLAYER, must fit on screen.
-2. Inspect UE4SS.log. `NativeMenuOwnedButtonClick` must register successfully
-   after Unreal initialization, followed by `Button click handler ready.`
-   There must be no early `ProcessEvent ... function is unavailable` failure.
-3. Click MULTIPLAYER. The MP menu must open on the first click, and the log
-   must include `Multiplayer selected.` The normal logo/menu must be hidden.
+2. Inspect UE4SS.log. There must be no integration panic, bridge fault, or
+   `ProcessEvent ... function is unavailable` failure. The Rust renderer uses
+   the existing cooked button delegate; the predecessor's custom handler and
+   startup log messages are not emitted by this client.
+3. Click MULTIPLAYER. The MP menu must open on the first click.
+   The normal logo/menu must be hidden.
 4. With enough maps or rooms for paging, click Next page, then activate Previous
    page with Enter. Each activation must change one page. Headings, details and
    status are plain text in the panel; only actions are buttons. Clicks must
@@ -131,3 +194,32 @@ Windows opened a firewall prompt for the local worker executable after room
 creation. The user was away and computer-use cannot operate security dialogs,
 so live checks paused there. The running catalog is explicitly a diagnostic
 draft: its zero start/finish coordinates are not approved for racing.
+
+## Rust prototype qualification checklist (2026-10-28)
+
+The historical C++ checks above do not qualify the Rust package. Record its
+DLL hash and use the matching protocol v9 master and worker builds.
+
+1. With the game closed, install the packaged RunwayMP client. Preserve the
+   separately installed official UE4SS v3.0.1 runtime and proxy.
+2. For metadata collection, enable `capture_map_metadata` in `client.json` and
+   fully restart. Play campaign and downloaded online maps in singleplayer.
+   Check that the journal records the expected native ID, start position and
+   rotation, finish component bounds and installed CSV hash. Compare finish
+   behavior to those bounds before approving metadata. Component observations
+   remain unapproved until reviewed.
+3. Build the complete reviewed catalog from both inventories. Confirm the
+   multiplayer picker can reach the first and last entry; test a catalog with
+   more than 512 entries, including refresh failure and a changed snapshot.
+4. Start two instances against the same local master and approved content
+   directory. Verify the same revision is downloaded and loaded by both,
+   readiness waits for native loading, and countdown releases input once.
+5. Finish two successive races, then test retry/death, leave/rejoin, a map
+   transition and readiness loss during staging. Verify names, results, input
+   and collision restoration, and reject stale spawn grants after a transition.
+6. Test cache reclamation with a small isolated fixture first. During game
+   testing, verify the active staged map is retained and edited files survive.
+   Stop the local master and confirm its worker exits before starting it again.
+
+Retain failures and relevant logs. Automated fixture bounds and successful
+CSV validation do not establish native loading or finish qualification.

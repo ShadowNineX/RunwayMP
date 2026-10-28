@@ -1,0 +1,42 @@
+[package]
+name = "runwaymp"
+version = "1.6.1"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "network_smoke"
+path = "tests/smoke/network_smoke.rs"
+
+[[bin]]
+name = "managed_smoke"
+path = "tests/smoke/managed_smoke.rs"
+
+[features]
+default = []
+ue4ss = []
+
+[dependencies]
+libloading = "0.8"
+rusty_enet = "=0.4.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = "=3.4.2"
+url = "2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

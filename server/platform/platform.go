@@ -24,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -31,6 +33,7 @@ const (
 	maxPartySize      = 4
 	maxRequestBytes   = 64 << 10
 	maxMapBytes       = 128 << 20
+	maxCatalogEntries = 8192
 	sessionLifetime   = 15 * time.Minute
 	failedTicketTTL   = 5 * time.Second
 	PhaseWaiting      = "waiting"
@@ -122,13 +125,19 @@ type Config struct {
 	// MaxConcurrentAuth bounds requests before calling the configured verifier.
 	// Native Steam helpers own one game-server runtime and therefore use one.
 	MaxConcurrentAuth int
-	Now               func() time.Time
+	// AllowLoopbackContent is a local-development-only exception for HTTP
+	// content URLs on literal loopback IP addresses. Production remains HTTPS.
+	AllowLoopbackContent bool
+	Now                  func() time.Time
 }
 
 type Platform struct {
 	mu              sync.Mutex
 	cfg             Config
 	maps            map[string]MapRevision
+	catalogOnce     sync.Once
+	catalogEntries  []catalogEntry
+	catalogSnapshot string
 	rooms           map[string]*room
 	parties         map[string]*party
 	partyByPlayer   map[string]string
@@ -197,7 +206,7 @@ func New(cfg Config) *Platform {
 	}
 	p := &Platform{cfg: cfg, maps: make(map[string]MapRevision), rooms: make(map[string]*room), parties: make(map[string]*party), partyByPlayer: make(map[string]string), playerRoom: make(map[string]string), sessions: make(map[string]session), sessionByPlayer: make(map[string]string), usedTickets: make(map[string]time.Time), failedTickets: make(map[string]time.Time), authInflight: make(chan struct{}, cfg.MaxConcurrentAuth), queued: make(map[string]queueEntry), usedNonces: make(map[string]time.Time), rate: make(map[string]rateBucket)}
 	for _, m := range cfg.Catalog {
-		if validMap(m) {
+		if validMapWithPolicy(m, cfg.AllowLoopbackContent) {
 			p.maps[mapKey(m.ID, m.Revision)] = cloneMap(m)
 		}
 	}
@@ -210,7 +219,7 @@ func (p *Platform) Handler() http.Handler {
 	mux.HandleFunc("/v1/me", p.me)
 	mux.HandleFunc("/v1/session", p.sessionHandler)
 	mux.HandleFunc("/v1/directory", p.directory)
-	mux.HandleFunc("/v1/catalog", p.catalog)
+	mux.HandleFunc("/v1/catalog", p.catalogPage)
 	mux.HandleFunc("/v1/parties", p.partiesHandler)
 	mux.HandleFunc("/v1/parties/", p.partiesHandler)
 	mux.HandleFunc("/v1/queue", p.queueHandler)
@@ -450,8 +459,12 @@ func (p *Platform) allow(remote string) bool {
 }
 
 func validMap(m MapRevision) bool {
+	return validMapWithPolicy(m, false)
+}
+
+func validMapWithPolicy(m MapRevision, allowLoopbackContent bool) bool {
 	if len(m.ID) == 0 || len(m.ID) > 64 || !validWireMapID(m.ID) || len(m.Revision) == 0 || len(m.Revision) > 128 ||
-		(m.BuildIdentifier != "" && (len(m.BuildIdentifier) > 128 || !validWireMapID(m.BuildIdentifier))) || len(m.Modes) == 0 || m.MaxBytes < 0 {
+		(m.BuildIdentifier != "" && (len(m.BuildIdentifier) > 128 || !validWireMapID(m.BuildIdentifier))) || len(m.DisplayName) > 256 || !utf8.ValidString(m.DisplayName) || containsControl(m.DisplayName) || len(m.Modes) == 0 || m.MaxBytes < 0 {
 		return false
 	}
 	if m.SHA256 != "" {
@@ -475,7 +488,7 @@ func validMap(m MapRevision) bool {
 	}
 	if m.CustomContent {
 		u, err := url.Parse(m.DownloadURL)
-		if err != nil || len(m.DownloadURL) > 2048 || strings.ContainsAny(m.DownloadURL, "\r\n\t#") || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" || m.SHA256 == "" || m.MaxBytes <= 0 || m.MaxBytes > maxMapBytes {
+		if err != nil || len(m.DownloadURL) > 2048 || strings.ContainsAny(m.DownloadURL, "\r\n\t#") || u.Host == "" || u.User != nil || u.Fragment != "" || m.SHA256 == "" || m.MaxBytes <= 0 || m.MaxBytes > maxMapBytes || !validContentURL(u, allowLoopbackContent) {
 			return false
 		}
 	}
@@ -487,12 +500,26 @@ func validMap(m MapRevision) bool {
 // fixtures and directory-only callers, while a master must never start with a
 // revision that its clients cannot verify and load.
 func ValidateCatalog(catalog []MapRevision) error {
+	return validateCatalog(catalog, false)
+}
+
+// ValidateCatalogForLocalDev permits the narrowly-scoped loopback HTTP
+// exception used by the local two-client prototype. It must never be used for
+// a public master.
+func ValidateCatalogForLocalDev(catalog []MapRevision) error {
+	return validateCatalog(catalog, true)
+}
+
+func validateCatalog(catalog []MapRevision, allowLoopbackContent bool) error {
 	if len(catalog) == 0 {
 		return errors.New("catalog is empty")
 	}
+	if len(catalog) > maxCatalogEntries {
+		return fmt.Errorf("catalog contains more than %d revisions", maxCatalogEntries)
+	}
 	seen := make(map[string]struct{}, len(catalog))
 	for _, m := range catalog {
-		if !validMap(m) || !validCatalogMapID(m.ID) || m.SHA256 == "" || m.MaxBytes <= 0 || m.MaxBytes > maxMapBytes {
+		if !validMapWithPolicy(m, allowLoopbackContent) || !validCatalogMapID(m.ID) || m.SHA256 == "" || m.MaxBytes <= 0 || m.MaxBytes > maxMapBytes {
 			return fmt.Errorf("invalid immutable map revision %q@%q", m.ID, m.Revision)
 		}
 		key := mapKey(m.ID, m.Revision)
@@ -502,6 +529,26 @@ func ValidateCatalog(catalog []MapRevision) error {
 		seen[key] = struct{}{}
 	}
 	return nil
+}
+
+func validContentURL(u *url.URL, allowLoopbackContent bool) bool {
+	if u.Scheme == "https" {
+		return true
+	}
+	if !allowLoopbackContent || u.Scheme != "http" || u.RawQuery != "" {
+		return false
+	}
+	host := net.ParseIP(u.Hostname())
+	return host != nil && host.IsLoopback()
+}
+
+func containsControl(value string) bool {
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // Catalog IDs are used by the native client as filenames under the game's

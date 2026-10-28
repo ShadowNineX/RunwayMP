@@ -13,27 +13,39 @@ tasks:
   help:
     desc: Show available tasks.
     cmds:
-      - cmd: 'echo "Available tasks: configure, build, clean, rebuild, compile-commands, build-server, server, deploy, launch, dev, dev-stop"'
+      - cmd: 'echo "Available tasks: configure, build, test, check, verify-prototype, clean, rebuild, build-server, server, package, deploy, launch, dev, dev-stop"'
 
   configure:
-    desc: Configure the project with xmake for Game__Shipping__Win64.
+    desc: Prepare the pinned official UE4SS v3.0.1 import library.
     cmds:
-      - cmd: 'xmake f -m Game__Shipping__Win64 -y'
+      - cmd: 'pwsh -NoProfile -File tools/build-ue4ss-sdk.ps1'
+      - cmd: 'pwsh -NoProfile -File tools/prepare-ue4ss-headers.ps1'
 
   build:
-    desc: Build the project with xmake for Game__Shipping__Win64.
+    desc: Build the Rust client and its UE4SS ABI adapter.
     cmds:
-      - cmd: 'xmake'
+      - cmd: 'pwsh -NoProfile -File tools/build.ps1'
 
-  compile-commands:
-    desc: Generate compile_commands.json for clangd/IDE integration.
+  test:
+    desc: Run the Rust client tests without loading Unreal.
     cmds:
-      - cmd: 'xmake project -k compile_commands'
+      - cmd: 'cargo test --locked'
+
+  verify-prototype:
+    desc: Verify prototype builds and regressions without deploying or launching Neodash.
+    cmds:
+      - cmd: 'pwsh -NoProfile -File tools/verify-prototype.ps1 -Native'
+
+  check:
+    desc: Check Rust formatting and all client targets.
+    cmds:
+      - cmd: 'cargo fmt --check'
+      - cmd: 'cargo clippy --locked --all-targets -- -D warnings'
 
   clean:
-    desc: Stop running game instances, clean xmake targets, and remove build directories.
+    desc: Clean Cargo outputs without stopping game processes or removing backups.
     cmds:
-      - cmd: 'powershell -NoProfile -Command "Stop-Process -Name Runway-Win64-Shipping -Force -ErrorAction SilentlyContinue; Stop-Process -Name mspdbsrv -Force -ErrorAction SilentlyContinue; xmake clean -a; if (Test-Path ''Binaries'') { Remove-Item -Recurse -Force ''Binaries'' }; if (Test-Path ''Intermediates'') { Remove-Item -Recurse -Force ''Intermediates'' }; if (Test-Path ''dist'') { Remove-Item -Recurse -Force ''dist'' }"'
+      - cmd: 'cargo clean'
 
   rebuild:
     desc: Clean, configure, and rebuild the project.
@@ -56,7 +68,7 @@ tasks:
       - cmd: 'powershell -NoProfile -Command ".\runwaymp.exe"'
 
   package:
-    desc: Build the complete client and local server package.
+    desc: Build the client-only distributable package.
     cmds:
       - cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -File tools/package.ps1'
 
@@ -64,7 +76,7 @@ tasks:
     desc: Install RunwayMP only; preserve the separately installed UE4SS v3.0.1 runtime.
     deps: [package]
     cmds:
-      - cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -File tools/install.ps1'
+      - cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -File tools/install.ps1 -GameDirectory "{{.GAME_DIR}}"'
 
   launch:
     desc: Launch game instances (e.g., task launch INSTANCES=1 or task launch INSTANCES=2).
@@ -78,9 +90,10 @@ tasks:
     vars:
       INSTANCES: '{{.INSTANCES | default "1"}}'
       CATALOG: '{{.CATALOG | default ""}}'
+      CONTENT: '{{.CONTENT | default ""}}'
     cmds:
       - task: deploy
-      - cmd: 'pwsh -NoProfile -ExecutionPolicy Bypass -File tools/dev.ps1 -Instances {{.INSTANCES}} -CatalogPath "{{.CATALOG}}"'
+      - cmd: 'pwsh -NoProfile -ExecutionPolicy Bypass -File tools/dev.ps1 -Instances {{.INSTANCES}} -CatalogPath "{{.CATALOG}}" -ContentDirectory "{{.CONTENT}}" -GameDirectory "{{.GAME_DIR}}"'
 
   dev-stop:
     desc: Stop only the local service started by task dev.

@@ -7,8 +7,9 @@ This document captures repository-specific quirks, memory safety guidelines, UMG
 ## 1. Game Environment & Paths
 
 - **UE4SS runtime pin**: Use the official `v3.0.1` release only: https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v3.0.1 (source commit `d935b5b23bac03b65c14ae38382b02007204cc2e`). Do not advance the SDK to main or an experimental build without an explicit user request.
-- **Runtime ownership**: RunwayMP packaging, deployment and dev tasks must never copy or replace `UE4SS.dll` or proxy DLLs such as `dwmapi.dll`. The user installs the pinned official runtime separately. Build the C++ mod against the matching release SDK/import library; do not claim ABI compatibility from a build against newer headers.
-- **Lua target**: Target only v3.0.1 APIs, with no version detection or fallback branches. `LoopInGameThreadWithDelay` and `CancelDelayedAction` are unavailable. For startup retries use `LoopAsync`, schedule UObject operations with `ExecuteInGameThread`, and return `true` to stop after verification or timeout. Keep CustomServer code outside this multiplayer repository.
+- **Runtime ownership**: RunwayMP packaging, deployment and dev tasks must never copy or replace `UE4SS.dll` or proxy DLLs such as `dwmapi.dll`. The user installs the pinned official runtime separately. Build the Rust client and C++ ABI adapter against the matching release SDK/import library; do not claim ABI compatibility from a build against newer headers.
+- **Client language**: Keep all client code in `src/` in Rust. C++ in `bridge/` exposes generic checked UE4SS capabilities; gameplay, menus, networking and service policy stay in Rust. The SDK remains third-party C++. Cargo is the client build. Keep CustomServer code outside this multiplayer repository.
+- **Game-thread driver**: Use only v3.0.1 hooks. The ABI adapter captures the game thread from BeginPlay/actor ticks and coalesces updates. Worker `on_update` must never access UObjects. Rust HTTP/content workers exchange copied data with the game thread.
 
 - **Game Executable**: `G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64\Runway-Win64-Shipping.exe`
 - **Root Launcher**: `G:\SteamLibrary\steamapps\common\Neodash\Runway.exe`
@@ -80,7 +81,9 @@ Discovered from FModel JSON asset exports (`C:\Programs\FModel\Output\Exports\Ru
 
 ---
 
-## 5. Companion Scripting (Lua)
+## 5. Rust Client and ABI Adapter
 
-- **Asynchronous Loop Pattern**: Use `LoopAsync(500, function() ... end)` in `src/Mod/main.lua` for non-blocking UI detection.
-- Return `true` from the `LoopAsync` callback once the `"RUNWAY MP"` button is successfully injected into `VerticalBox_158` to automatically terminate the loop.
+- Keep Unreal calls behind `src/unreal.rs`; opaque handles use weak object identity and must be validated after map travel.
+- Reflected parameter storage, including strings, structs and arrays, is initialized and destroyed by the matching SDK. Use scoped `CallFrame` values for temporary reflected data; do not expose raw parameter pointers to Rust.
+- Catch Rust panics before crossing the C ABI. The adapter contains SEH faults before returning to Rust. A fault stops synchronization and requires a complete game restart.
+- Do not hot-reload or unload the client during gameplay. Callback code remains resident until process exit; UObject cleanup runs on the game thread.

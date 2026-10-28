@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -610,5 +611,45 @@ func TestMapRevisionCustomContentMetadataIsConsistent(t *testing.T) {
 	bad.MaxBytes = maxMapBytes + 1
 	if validMap(bad) {
 		t.Fatal("custom revision above the content cache limit was accepted")
+	}
+}
+
+func TestLocalDevelopmentCatalogAllowsOnlyLiteralLoopbackHTTPContent(t *testing.T) {
+	revision := MapRevision{ID: "map", Revision: "1", Modes: []string{"retry"}, CustomContent: true, SHA256: strings.Repeat("a", 64), MaxBytes: 1024, DownloadURL: "http://127.0.0.1:3000/v1/content/" + strings.Repeat("a", 64)}
+	if err := ValidateCatalog([]MapRevision{revision}); err == nil {
+		t.Fatal("production catalog accepted HTTP content")
+	}
+	if err := ValidateCatalogForLocalDev([]MapRevision{revision}); err != nil {
+		t.Fatalf("local loopback catalog rejected: %v", err)
+	}
+	for _, address := range []string{"http://localhost:3000/content", "http://127.0.0.1:3000/content?token=x", "http://192.0.2.1:3000/content"} {
+		bad := revision
+		bad.DownloadURL = address
+		if err := ValidateCatalogForLocalDev([]MapRevision{bad}); err == nil {
+			t.Errorf("local catalog accepted %q", address)
+		}
+	}
+	if _, ok := New(Config{Catalog: []MapRevision{revision}}).mapFor(revision.ID, revision.Revision, "retry"); ok {
+		t.Fatal("production platform accepted HTTP content")
+	}
+	if _, ok := New(Config{Catalog: []MapRevision{revision}, AllowLoopbackContent: true}).mapFor(revision.ID, revision.Revision, "retry"); !ok {
+		t.Fatal("local platform rejected loopback HTTP content")
+	}
+}
+
+func TestCatalogBoundsDisplayNamesAndRevisionCount(t *testing.T) {
+	base := MapRevision{ID: "map", Revision: "1", Modes: []string{"retry"}, SHA256: strings.Repeat("a", 64), MaxBytes: 1}
+	badName := base
+	badName.DisplayName = "bad\x00name"
+	if err := ValidateCatalog([]MapRevision{badName}); err == nil {
+		t.Fatal("catalog accepted a control character in display name")
+	}
+	tooMany := make([]MapRevision, maxCatalogEntries+1)
+	for i := range tooMany {
+		tooMany[i] = base
+		tooMany[i].Revision = strconv.Itoa(i)
+	}
+	if err := ValidateCatalog(tooMany); err == nil {
+		t.Fatal("catalog accepted more than the supported revision count")
 	}
 }

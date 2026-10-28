@@ -165,6 +165,51 @@ func (m *MatchRuntime) Ready(id uint32, round uint32) bool {
 	p.Ready = true
 	return true
 }
+
+// NativeNotReady withdraws a player's game-world readiness lease. It is safe
+// to accept a pre-grant observation during staging: the authenticated peer can
+// only make its own lease less permissive, and the reliable control channel
+// orders this withdrawal before any later fresh Ready.
+func (m *MatchRuntime) NativeNotReady(id, round, generation uint32) bool {
+	p := m.players[id]
+	if p == nil || !p.Connected || !p.Ready {
+		return false
+	}
+	switch m.phase {
+	case matchWaiting, matchLoading:
+		if generation != 0 || (round != 0 && round != m.roundID) {
+			return false
+		}
+		p.Ready = false
+		return true
+	case matchStaging:
+		// A client may have loaded the previous state immediately before the
+		// worker created this round, so its round/generation can still be zero.
+		// Do not permit a future lease to revoke this one.
+		if round > m.roundID || generation > p.SpawnGeneration {
+			return false
+		}
+		p.Ready = false
+		m.phase = matchWaiting
+		m.deadline = time.Time{}
+		// The owner's requested start remains pending; only a new verified
+		// Ready can create a replacement round and grants.
+		m.startRequested = m.config.ManualStart
+		return true
+	case matchRacing:
+		// The worker may have advanced to racing before the client received the
+		// grant. A stale observed lease can only revoke this authenticated
+		// player's authority; it must not leave the server-side Ready lease live.
+		if round > m.roundID || generation > p.SpawnGeneration {
+			return false
+		}
+		p.Ready = false
+		p.WaitingNext = true
+		return true
+	default:
+		return false
+	}
+}
 func (m *MatchRuntime) Retry(id, round, generation uint32) (uint32, bool) {
 	p := m.players[id]
 	if p == nil || !p.Connected || p.WaitingNext || p.Finished || p.Eliminated || m.config.Mode == "one_life" || m.phase != matchRacing || round != m.roundID || generation != p.SpawnGeneration {

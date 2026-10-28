@@ -1,4 +1,5 @@
 {
   "master_url": "",
-  "allow_loopback_http": false
+  "allow_loopback_http": false,
+  "capture_map_metadata": false
 }

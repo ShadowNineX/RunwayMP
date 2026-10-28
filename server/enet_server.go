@@ -311,7 +311,7 @@ func (server *enetServer) handleReceive(peer enet.Peer, channel uint8, data []by
 		case packetMapSelect, packetSetRules:
 			server.rejectPeer(peer)
 			return
-		case packetReady, packetRetry, packetFinish, packetDeath:
+		case packetReady, packetRetry, packetFinish, packetDeath, packetNativeNotReady:
 			round, generation, err := decodeMatchAction(data, data[5])
 			if err != nil || channel != 1 {
 				server.rejectPeer(peer)
@@ -323,6 +323,8 @@ func (server *enetServer) handleReceive(peer enet.Peer, channel uint8, data []by
 			case packetReady:
 				ok = server.managed.Ready(playerID, round)
 				lifecycle = lifecycleReady
+			case packetNativeNotReady:
+				ok = server.managed.NativeNotReady(playerID, round, generation)
 			case packetRetry:
 				if generation, ok = server.managed.Retry(playerID, round, generation); ok {
 					server.sendSpawnGrant(peer, playerID, generation)

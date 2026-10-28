@@ -5,6 +5,11 @@ param(
     [switch]$Stop,
     [switch]$NoLaunch,
     [string]$CatalogPath,
+    [string]$ContentDirectory,
+    [string]$StateDirectory,
+    [string]$PlatformStateDirectory,
+    [ValidateScript({ $_ -gt 0 })]
+    [long]$ContentBudgetBytes = 1073741824,
     [string]$GameDirectory = 'G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64'
 )
 $ErrorActionPreference = 'Stop'
@@ -12,10 +17,11 @@ $projectRoot = Split-Path $PSScriptRoot -Parent
 $gameBinaryDirectory = [IO.Path]::GetFullPath($GameDirectory)
 $gameRoot = [IO.Path]::GetFullPath((Join-Path $gameBinaryDirectory '..\..\..'))
 $gameLauncher = Join-Path $gameRoot 'Runway.exe'
-$stateDirectory = Join-Path $projectRoot 'dist\dev'
+$stateDirectory = if ($StateDirectory) { [IO.Path]::GetFullPath($StateDirectory) } else { Join-Path $projectRoot 'dist\dev' }
 $stateFile = Join-Path $stateDirectory 'local-server.json'
 $settingsFile = Join-Path $stateDirectory 'platform-settings.json'
-$platformStateFile = Join-Path $projectRoot 'dist\platform-local\master-state.json'
+$platformStateDirectoryPath = if ($PlatformStateDirectory) { [IO.Path]::GetFullPath($PlatformStateDirectory) } else { Join-Path $projectRoot 'dist\platform-local' }
+$platformStateFile = Join-Path $platformStateDirectoryPath 'master-state.json'
 $platformScript = Join-Path $PSScriptRoot 'platform-local.ps1'
 
 function Read-State([string]$Path) {
@@ -72,13 +78,26 @@ $settings = Read-State $settingsFile
 if ($server -and $CatalogPath -and (Resolve-Path -LiteralPath $CatalogPath).Path -ne $platform.catalog) {
     throw 'The running local platform uses another catalog. Stop it explicitly before changing catalogs.'
 }
+if ($server -and $ContentDirectory -and (Resolve-Path -LiteralPath $ContentDirectory).Path -ne $platform.content_directory) {
+    throw 'The running local platform uses another content directory. Stop it explicitly before changing content.'
+}
+if ($server -and $PSBoundParameters.ContainsKey('ContentBudgetBytes') -and $ContentBudgetBytes -ne $platform.content_budget_bytes) {
+    throw 'The running local platform uses another content budget. Stop it explicitly before changing the budget.'
+}
 if (!$server) {
     if (!$CatalogPath) {
         $CatalogPath = if ($settings) { $settings.catalog } elseif ($platform) { $platform.catalog } else { $null }
     }
     if (!$CatalogPath) { throw 'First local setup needs an approved catalog: task dev INSTANCES=2 CATALOG="C:\path\catalog.json"' }
     $startOptions = @{Start = $true; LocalDevAuth = $true; CatalogPath = $CatalogPath}
+    $startOptions.StateDirectory = $platformStateDirectoryPath
     $previous = if ($settings) { $settings } else { $platform }
+    if (!$ContentDirectory -and $previous) { $ContentDirectory = $previous.content_directory }
+    if ($ContentDirectory) { $startOptions.ContentDirectory = $ContentDirectory }
+    if (!$PSBoundParameters.ContainsKey('ContentBudgetBytes') -and $previous -and $previous.content_budget_bytes) {
+        $ContentBudgetBytes = [long]$previous.content_budget_bytes
+    }
+    $startOptions.ContentBudgetBytes = $ContentBudgetBytes
     if ($previous) {
         $startOptions.HttpPort = ([uri]$previous.master_url).Port
         $startOptions.WorkerBasePort = [int]$previous.worker_base_port
@@ -105,6 +124,7 @@ try {
     if ($null -eq $catalog.maps) { throw 'The local service did not return a multiplayer catalog.' }
     [ordered]@{
         catalog = $platform.catalog; steam_api = $platform.steam_api; master_url = $platform.master_url
+        content_directory = $platform.content_directory; content_budget_bytes = $platform.content_budget_bytes
         worker_base_port = $platform.worker_base_port; worker_last_port = $platform.worker_last_port
     } | ConvertTo-Json | Set-Content -LiteralPath $settingsFile -Encoding utf8NoBOM
     [ordered]@{
@@ -142,7 +162,7 @@ try {
     foreach ($index in 1..$Instances) {
         $priorGames = @(Get-Process -Name 'Runway-Win64-Shipping' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $shippingExecutable } | Select-Object -ExpandProperty Id)
         $launchTime = Get-Date
-        Start-Process -FilePath $gameLauncher -WorkingDirectory $gameRoot -ArgumentList '-ALLOW_MULTIPLE_INSTANCES -windowed -ResX=1280 -ResY=720' -WindowStyle Hidden | Out-Null
+        Start-Process -FilePath $gameLauncher -WorkingDirectory $gameRoot -ArgumentList '-ALLOW_MULTIPLE_INSTANCES -windowed -ResX=1280 -ResY=720' | Out-Null
         $game = $null
         foreach ($attempt in 1..40) {
             Start-Sleep -Milliseconds 500

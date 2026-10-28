@@ -10,7 +10,7 @@ import (
 
 const (
 	protocolMagic   uint32 = 0x504D5752
-	protocolVersion byte   = 8
+	protocolVersion byte   = 9
 
 	packetWelcome          byte = 1
 	packetPlayerJoined     byte = 2
@@ -36,6 +36,7 @@ const (
 	packetDeath            byte = 22
 	packetTimePing         byte = 23
 	packetTimePong         byte = 24
+	packetNativeNotReady   byte = 25
 
 	headerSize                      = 8
 	welcomePacketSize               = 16
