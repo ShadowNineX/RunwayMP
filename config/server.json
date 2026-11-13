@@ -1,0 +1,10 @@
+{
+  "role": "relay",
+  "enet_port": 7777,
+  "http_address": ":3000",
+  "server_name": "Public Runway Server",
+  "max_players": 32,
+  "deleter_enabled": true,
+  "timer_enabled": true,
+  "car_bumps_enabled": false
+}

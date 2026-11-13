@@ -417,6 +417,7 @@ version = "1.6.1"
 dependencies = [
  "cc",
  "libloading",
+ "runwaymp-protocol",
  "rusty_enet",
  "serde",
  "serde_json",
@@ -424,6 +425,26 @@ dependencies = [
  "ureq",
  "url",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "runwaymp-protocol"
+version = "1.6.1"
+
+[[package]]
+name = "runwaymp-server"
+version = "1.6.1"
+dependencies = [
+ "base64",
+ "ring",
+ "runwaymp-protocol",
+ "rustls",
+ "rusty_enet",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq-proto",
+ "url",
 ]
 
 [[package]]

@@ -1,3 +1,8 @@
+[workspace]
+members = ["protocol", "rust-server"]
+default-members = ["."]
+resolver = "3"
+
 [package]
 name = "runwaymp"
 version = "1.6.1"
@@ -19,16 +24,18 @@ path = "tests/smoke/managed_smoke.rs"
 [features]
 default = []
 ue4ss = []
+dev-tools = []
 
 [dependencies]
 libloading = "0.8"
+runwaymp-protocol = { path = "protocol" }
 rusty_enet = "=0.4.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 ureq = "=3.4.2"
 url = "2"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 cc = "1"

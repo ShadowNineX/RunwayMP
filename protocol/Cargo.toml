@@ -1,0 +1,7 @@
+[package]
+name = "runwaymp-protocol"
+version = "1.6.1"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+autotests = false
