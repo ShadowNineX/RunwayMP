@@ -107,6 +107,114 @@ fn verified_map() -> ApprovedMapMetadata {
     }
 }
 
+fn vote_and_start_next_map(
+    fixture: &Fixture,
+    host: &mut NetworkManager,
+    guest: &mut NetworkManager,
+) {
+    use serde_json::json;
+    const NEXT_MAP: &str = "level1-02";
+    let path = format!("/v1/rooms/{}", fixture.room_id);
+    let room = |session: &str| {
+        let response = platform_request(fixture, "GET", &path, session, "");
+        require(response.starts_with(b"HTTP/1.1 200"), "read current room");
+        response_json(&response)
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let host_ballot = loop {
+        let view = room(&fixture.host_session);
+        if view["ballot_generation"].as_u64().is_some_and(|id| id > 0) {
+            break view;
+        }
+        require(Instant::now() < deadline, "master opens the result ballot");
+        advance(host, guest);
+    };
+    let guest_ballot = room(&fixture.guest_session);
+    require(
+        host_ballot["ballot"] == guest_ballot["ballot"]
+            && host_ballot["ballot_generation"] == guest_ballot["ballot_generation"]
+            && host_ballot["ballot"][0]["id"] == NEXT_MAP
+            && host_ballot["replay"]["id"] == "level1-01",
+        "host and guest see the same next map and replay choices",
+    );
+    let vote_path = format!("{path}/vote");
+    let generation = host_ballot["ballot_generation"].as_u64().unwrap();
+    for (session, map) in [
+        (&fixture.host_session, "level1-01"),
+        (&fixture.guest_session, NEXT_MAP),
+        (&fixture.host_session, NEXT_MAP),
+    ] {
+        let body = json!({"id":map,"revision":"smoke","ballot_generation":generation});
+        let response = platform_request(fixture, "POST", &vote_path, session, &body.to_string());
+        require(
+            response.starts_with(b"HTTP/1.1 202"),
+            "master records the current vote",
+        );
+    }
+    let voted = room(&fixture.guest_session);
+    require(
+        voted["ballot"][0]["votes"] == 2 && voted["replay"]["votes"] == 0,
+        "a changed vote is reflected for other clients",
+    );
+
+    let previous_epoch = host.get_session_epoch();
+    let previous_round = host.round_id();
+    let deadline = Instant::now() + Duration::from_secs(36);
+    loop {
+        advance(host, guest);
+        if host.match_phase() == 0
+            && guest.match_phase() == 0
+            && host.get_session_map() == NEXT_MAP
+            && guest.get_session_map() == NEXT_MAP
+        {
+            break;
+        }
+        require(
+            Instant::now() < deadline,
+            "both clients receive the winning map after Results",
+        );
+    }
+    require(
+        host.get_session_epoch() > previous_epoch
+            && host.get_session_epoch() == guest.get_session_epoch()
+            && host.spawn_generation() == 0
+            && guest.spawn_generation() == 0,
+        "vote rotation invalidates previous spawn authority on both clients",
+    );
+    require(
+        room(&fixture.host_session)["room"]["playlist"][0]["id"] == NEXT_MAP,
+        "HTTP lobby and ENet worker agree on the winning map",
+    );
+    start_match(fixture);
+    wait_for(host, guest, "second round enters Loading", |host, guest| {
+        host.match_phase() == 2 && guest.match_phase() == 2
+    });
+    for client in [&mut *host, &mut *guest] {
+        client.set_approved_map(ApprovedMapMetadata {
+            id: NEXT_MAP.into(),
+            ..verified_map()
+        });
+        client.set_ready_intent(true);
+        require(
+            client.report_native_ready(),
+            "second-round native-ready enqueue",
+        );
+    }
+    wait_for(
+        host,
+        guest,
+        "both clients receive second-round grants",
+        |host, guest| {
+            host.start_allowed()
+                && guest.start_allowed()
+                && host.round_id() > previous_round
+                && host.round_id() == guest.round_id()
+                && host.spawn_generation() == 1
+                && guest.spawn_generation() == 1
+        },
+    );
+}
+
 fn start_fixture(
     path: &str,
     mode: &str,
@@ -121,8 +229,17 @@ fn start_fixture(
     fs::create_dir(&root).expect("create private fixture directory");
     let catalog = root.join("catalog.json");
     let key = root.join("admission.key");
-    fs::write(&catalog, json!([{"id":"level1-01","revision":"smoke","display_name":"Smoke",
-        "modes":["retry","one_life"],"start":[0,0,0],"finish_min":[-1000,-1000,-1000],"finish_max":[1000,1000,1000]}]).to_string()).unwrap();
+    let mut maps = vec![
+        json!({"id":"level1-01","revision":"smoke","display_name":"Smoke",
+        "modes":["retry","one_life"],"start":[0,0,0],"finish_min":[-1000,-1000,-1000],"finish_max":[1000,1000,1000]}),
+    ];
+    let mut playlist = vec![json!({"id":"level1-01","revision":"smoke"})];
+    if mode == "retry" {
+        maps.push(json!({"id":"level1-02","revision":"smoke","display_name":"Next smoke",
+            "modes":["retry"],"start":[0,0,0],"finish_min":[-1000,-1000,-1000],"finish_max":[1000,1000,1000]}));
+        playlist.push(json!({"id":"level1-02","revision":"smoke"}));
+    }
+    fs::write(&catalog, json!(maps).to_string()).unwrap();
     fs::write(&key, b"isolated-loopback-smoke-signing-fixture-key").unwrap();
     let http_port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -204,7 +321,7 @@ fn start_fixture(
         &host_session,
         json!({"name":"Rust smoke","public":true,"mode":mode,
         "allow_join_in_progress":allow_join_in_progress,
-        "playlist":[{"id":"level1-01","revision":"smoke"}]}),
+        "playlist":playlist}),
         201,
     );
     let room_id = host["room"]["id"].as_str().unwrap().to_owned();
@@ -220,7 +337,7 @@ fn start_fixture(
     let settings_path = format!("/v1/rooms/{room_id}/settings");
     let mut settings = json!({"name":"Rust smoke","public":true,"mode":mode,
         "deleter_enabled":false,"allow_join_in_progress":allow_join_in_progress,
-        "playlist":[{"id":"level1-01","revision":"smoke"}]});
+        "playlist":playlist});
     call("PUT", &settings_path, &guest_session, settings.clone(), 403);
     let changed = call("PUT", &settings_path, &host_session, settings.clone(), 200);
     require(
@@ -707,7 +824,9 @@ fn main() {
         "Retry broadcasts the old life crash before spawning the new life",
     );
     require(
-        guest.start_allowed() && !guest.is_eliminated() && guest.take_spawn_grant().is_none(),
+        guest.match_phase() == 5
+            && !guest.local_round_complete()
+            && guest.take_spawn_grant().is_none(),
         "a remote crash does not interrupt the other racer's life",
     );
     guest.request_retry();
@@ -928,6 +1047,7 @@ fn main() {
                 && host.get_player_count() == 2
         },
     );
+    vote_and_start_next_map(&fixture, &mut host, &mut guest);
     host.shutdown();
     guest.shutdown();
 
@@ -1155,6 +1275,6 @@ fn main() {
     one_life_host.shutdown();
     one_life_guest.shutdown();
     println!(
-        "PASS: managed Rust ENet admission, late join, One Life spectator, grants, clock, correction, finish, and reconnect smoke."
+        "PASS: managed Rust ENet admission, late join, One Life spectator, grants, clock, correction, finish, vote rotation, and reconnect smoke."
     );
 }

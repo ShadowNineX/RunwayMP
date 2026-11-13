@@ -47,10 +47,10 @@ try {
     $processBefore = Get-Process -Id $state.process_id
     if ($state.content_directory -ne (Resolve-Path -LiteralPath $cache).Path) { throw 'Launcher lost the content directory.' }
     $listing = Invoke-RestMethod -Uri "$baseUrl/v1/catalog" -TimeoutSec 5
-    if ($listing.total -ne 1 -or $listing.maps[0].id -ne $entry.id) { throw 'Go catalog does not match Rust publication.' }
+    if ($listing.total -ne 1 -or $listing.maps[0].id -ne $entry.id) { throw 'The Rust server catalog does not match the published catalog.' }
     $response = Invoke-WebRequest -Uri "$baseUrl/v1/content/$hash" -TimeoutSec 5
     if ($response.Content -is [byte[]]) { $download = $response.Content } else { $download = [Text.Encoding]::UTF8.GetBytes([string]$response.Content) }
-    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download)).ToLowerInvariant() -ne $hash) { throw 'Go content bytes do not match the published revision.' }
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($download)).ToLowerInvariant() -ne $hash) { throw 'The downloaded bytes do not match the published revision.' }
     $proof = [Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes('runwaymp-local:local-pipeline:1')).ToLowerInvariant()
     $auth = Invoke-RestMethod -Method Post -Uri "$baseUrl/v1/auth" -ContentType 'application/json' -Body (@{steam_id='local-pipeline'; ticket=$proof} | ConvertTo-Json) -TimeoutSec 5
     $headers = @{Authorization="Bearer $($auth.access_token)"}
@@ -71,7 +71,7 @@ try {
     if (Test-Path -LiteralPath (Join-Path $platformState 'master-state.json')) {
         & $platformScript -Stop -StateDirectory $platformState
     }
-    # A force-stopped master must also release its leased child worker port.
+    # A stopped master must also release its leased room worker port.
     if ($room -and $room.room.id) {
         $released = $false
         $deadline = [DateTime]::UtcNow.AddSeconds(5)
