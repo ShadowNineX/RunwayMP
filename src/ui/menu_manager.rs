@@ -1488,16 +1488,25 @@ impl MenuManager {
                     }
                 }
                 5 => {
+                    let round_time = network
+                        .clock_ready()
+                        .then(|| network.phase_remaining_seconds());
                     if network.is_one_life_match() && network.is_eliminated() {
                         self.view.screen = Screen::Racing;
-                        self.view.status = one_life_race_status(&self.game_status, true, false)
-                            .expect("eliminated One Life status");
+                        self.view.status = append_round_time(
+                            one_life_race_status(&self.game_status, true, false)
+                                .expect("eliminated One Life status"),
+                            round_time,
+                        );
                         return;
                     }
                     if network.local_round_complete() {
                         self.view.screen = Screen::Racing;
-                        self.view.status = one_life_race_status(&self.game_status, false, true)
-                            .expect("finished One Life status");
+                        self.view.status = append_round_time(
+                            one_life_race_status(&self.game_status, false, true)
+                                .expect("finished One Life status"),
+                            round_time,
+                        );
                         return;
                     }
                     if network.spawn_generation() == 0 {
@@ -1518,6 +1527,7 @@ impl MenuManager {
                         network.clock_ready(),
                         &self.game_status,
                         self.native_stopwatch_seconds,
+                        round_time,
                     );
                 }
                 6 => {
@@ -1536,35 +1546,47 @@ fn racing_overlay_status(
     clock_ready: bool,
     status: &str,
     native_time: Option<f32>,
+    round_time: Option<f64>,
 ) -> (String, bool) {
     if !clock_ready {
         return ("Waiting for race synchronization…".into(), false);
     }
-    match status {
+    let message = match status {
         "Waiting for the server to reset the car"
-        | "Waiting for Neodash to respawn the local car" => ("Respawning…".into(), false),
-        "Waiting for the server to confirm elimination" => {
-            ("Waiting for elimination…".into(), false)
-        }
+        | "Waiting for Neodash to respawn the local car" => Some("Respawning…"),
+        "Waiting for the server to confirm elimination" => Some("Waiting for elimination…"),
         "Gameplay update failed safely" => {
-            ("Multiplayer sync stopped. Restart Neodash.".into(), false)
+            return ("Multiplayer sync stopped. Restart Neodash.".into(), false);
         }
-        _ => native_time.map_or_else(
-            || (String::new(), false),
-            |seconds| {
-                let millis = (f64::from(seconds) * 1000.0).round() as u64;
-                (
-                    format!(
-                        "{:02}:{:02}.{:03}",
-                        millis / 60_000,
-                        millis / 1000 % 60,
-                        millis % 1000
-                    ),
-                    true,
-                )
-            },
-        ),
+        _ => None,
+    };
+    if let Some(message) = message {
+        return (append_round_time(message.into(), round_time), false);
     }
+    let elapsed = native_time.map_or_else(String::new, |seconds| {
+        let millis = (f64::from(seconds) * 1000.0).round() as u64;
+        format!(
+            "{:02}:{:02}.{:03}",
+            millis / 60_000,
+            millis / 1000 % 60,
+            millis % 1000
+        )
+    });
+    let status = append_round_time(elapsed, round_time);
+    let visible = !status.is_empty();
+    (status, visible)
+}
+
+fn append_round_time(mut status: String, remaining: Option<f64>) -> String {
+    if let Some(remaining) = remaining.filter(|seconds| seconds.is_finite()) {
+        let seconds = remaining.ceil().max(0.0) as u64;
+        if !status.is_empty() {
+            status.push_str(" · ");
+        }
+        use std::fmt::Write;
+        let _ = write!(status, "{}:{:02} left", seconds / 60, seconds % 60);
+    }
+    status
 }
 
 fn one_life_race_status(game_status: &str, eliminated: bool, finished: bool) -> Option<String> {

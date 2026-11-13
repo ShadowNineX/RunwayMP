@@ -373,16 +373,26 @@ fn voting_status_shows_the_authoritative_phase_deadline() {
 #[test]
 fn racing_overlay_uses_only_native_time_or_actionable_status() {
     assert_eq!(
-        racing_overlay_status(true, "Racing", Some(62.345)),
-        ("01:02.345".into(), true)
+        racing_overlay_status(true, "Racing", Some(62.345), Some(117.65)),
+        ("01:02.345 · 1:58 left".into(), true)
     );
     assert_eq!(
-        racing_overlay_status(true, "Loading remote cars", None),
-        (String::new(), false)
+        racing_overlay_status(true, "Loading remote cars", None, Some(0.1)),
+        ("0:01 left".into(), true)
     );
     assert_eq!(
-        racing_overlay_status(true, "Waiting for the server to reset the car", Some(10.0)),
-        ("Respawning…".into(), false)
+        racing_overlay_status(
+            true,
+            "Waiting for the server to reset the car",
+            Some(10.0),
+            Some(50.0)
+        ),
+        ("Respawning… · 0:50 left".into(), false)
+    );
+    assert_eq!(append_round_time(String::new(), Some(-1.0)), "0:00 left");
+    assert_eq!(
+        racing_overlay_status(false, "Racing", Some(62.345), None),
+        ("Waiting for race synchronization…".into(), false)
     );
 }
 

@@ -20,7 +20,7 @@ const PANEL_HEIGHT: f32 = 960.0;
 // earlier than the normal race status.
 const COMPACT_PANEL_HEIGHT: f32 = 206.0;
 const COMPACT_STATUS_MAX_CHARS: usize = 104;
-const STOPWATCH_PANEL_SIZE: [f32; 2] = [290.0, 106.0];
+const STOPWATCH_PANEL_SIZE: [f32; 2] = [560.0, 106.0];
 const ACTION_WIDTH: f32 = 540.0;
 const ACTION_HEIGHT: f32 = 100.0;
 const DETAIL_WIDTH: f32 = 1068.0;

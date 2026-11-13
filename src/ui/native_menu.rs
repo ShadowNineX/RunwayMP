@@ -399,7 +399,7 @@ impl NativeMenu {
                 Screen::Browser => "MULTIPLAYER",
                 Screen::Lobby => "CUSTOM LOBBY",
                 Screen::Racing => unreachable!(),
-                Screen::Results => "RACE RESULTS",
+                Screen::Results => "ROUND OVER",
             }
             .into(),
             subtitle: if self.view.screen == Screen::Lobby {
