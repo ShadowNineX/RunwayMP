@@ -200,19 +200,39 @@ fn vote_and_start_next_map(
             "second-round native-ready enqueue",
         );
     }
-    wait_for(
-        host,
-        guest,
-        "both clients receive second-round grants",
-        |host, guest| {
-            host.start_allowed()
-                && guest.start_allowed()
-                && host.round_id() > previous_round
-                && host.round_id() == guest.round_id()
-                && host.spawn_generation() == 1
-                && guest.spawn_generation() == 1
-        },
-    );
+    let both_racing = |host: &NetworkManager, guest: &NetworkManager| {
+        host.start_allowed()
+            && guest.start_allowed()
+            && host.round_id() > previous_round
+            && host.round_id() == guest.round_id()
+            && host.spawn_generation() == 1
+            && guest.spawn_generation() == 1
+    };
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !both_racing(host, guest) && Instant::now() < deadline {
+        advance(host, guest);
+    }
+    if !both_racing(host, guest) {
+        let describe = |client: &NetworkManager| {
+            format!(
+                "phase={} epoch={} round={} spawn={} clock={} terminal={} player={} count={}",
+                client.match_phase(),
+                client.get_session_epoch(),
+                client.round_id(),
+                client.spawn_generation(),
+                client.clock_ready(),
+                client.local_round_complete(),
+                client.get_local_player_id(),
+                client.get_player_count(),
+            )
+        };
+        panic!(
+            "second-round grants after round {previous_round}: host [{}], guest [{}], room {}",
+            describe(host),
+            describe(guest),
+            room(&fixture.host_session)["room"],
+        );
+    }
 }
 
 fn start_fixture(
@@ -782,7 +802,24 @@ fn main() {
         host_saw_late_joiner,
         "original racer receives the late joiner's transform",
     );
+    let leave = platform_request(
+        &fixture,
+        "DELETE",
+        &format!("/v1/rooms/{}/leave", fixture.room_id),
+        &late_session,
+        "{}",
+    );
+    require(
+        leave.starts_with(b"HTTP/1.1 200"),
+        "late joiner leaves the room",
+    );
     late_joiner.shutdown();
+    wait_for(
+        &mut host,
+        &mut guest,
+        "both original racers observe the late joiner leave",
+        |host, guest| host.get_player_count() == 2 && guest.get_player_count() == 2,
+    );
 
     send_spawn_pose(&mut host, host_grant);
     send_spawn_pose(&mut guest, guest_grant);
