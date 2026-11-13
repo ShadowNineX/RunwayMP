@@ -192,6 +192,19 @@ impl SpectatorController {
             self.detach_target();
             return false;
         }
+        // Native spectator ticks move this pawn to the observed ghost. Hide
+        // the pawn and its driving HUD while the ghost supplies the camera.
+        if local_car.get_bool("bHidden") != Some(true)
+            && !local_car.invoke("SetActorHiddenInGame", &[Arg::bool("bNewHidden", true)])
+        {
+            self.detach_target();
+            return false;
+        }
+        if self.hud_visibility.is_some() {
+            let _ = self
+                .hud
+                .invoke("SetVisibility", &[Arg::int("InVisibility", 2)]);
+        }
         log(&format!(
             "Spectator camera attached to player {}.",
             target.player_id
