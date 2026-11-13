@@ -9,17 +9,17 @@ This milestone does not change the existing package version or claim a release.
 
 | Gate | Required evidence | Current status |
 | --- | --- | --- |
-| Campaign coverage | Every track in the cooked campaign selector is available by default; test native loading | 73 IDs and titles are bundled; the launcher builds the catalog from the installed CSVs. All-map live coverage remains to test |
-| Map selection and voting | Owner can select a track; both clients receive the same server ballot and load its winner | Lobby picker pages through six maps at a time. The server freezes six eligible candidates after each local campaign race and resolves votes before rotating |
-| Escape during racing | Escape menu remains interactive without freezing the shared race | The active managed race intercepts the native pause handler and opens the RunwayMP race menu. Live pause/sync confirmation is separate |
-| Build and regression checks | Rust workspace tests/lint; Rust operator smoke; pinned native DLL build; installer preservation | Run `tools/verify-prototype.ps1 -Native` and retain its report |
+| Campaign coverage | Every track in the cooked campaign selector is available by default; test native loading | Both Neodash clients loaded and spawned on all 73 tracks, with 146 valid receipts |
+| Map selection and voting | Owner can select a track; both clients receive the same server ballot and load its winner | Both clients replayed S-04 after a Replay vote, and loaded 1-04 after voting to move on from 2-13s |
+| Escape during racing | Escape menu remains interactive without freezing the shared race | In native Retry on 1-01, the stock menu remained open while the Deleter caught the car and its next spawn was applied |
+| Build and regression checks | Rust workspace tests/lint; Rust operator smoke; pinned native DLL build; installer preservation | `tools/verify-prototype.ps1 -Offline -Native` passed on 2026-11-13 |
 | Room lifecycle | Two game clients authenticate, create/join one room, agree on map/rules and show both players | Two native Rust clients passed create/public discovery/join, shared map/Retry rules, 2/8 membership and leave reconciliation on 2026-10-28 using loopback development identities; production Steam flow remains to qualify |
-| Verified native travel | Both clients load the server-selected CSV/revision, verify the live start marker, then become ready | Local catalog needs no manually approved coordinates. Fresh two-client game run required |
-| Synchronized race | Server grants the current round/spawn; countdown releases input once; cars, names and progress remain visible | Fresh two-client game run required |
-| Finish and replay | Finish produces one result per player; returning to lobby allows a second race | Fresh two-race game run required |
-| Recovery | Retry/death obey mode; disconnect, worker replacement and rejoin cannot reuse stale round/spawn authority | Automated regressions plus fresh game run required |
+| Verified native travel | Both clients load the server-selected CSV/revision, verify the live start marker, then become ready | All 73 native map pairs passed. Also verified a live join and a same-room replay on S-04 |
+| Synchronized race | Server grants the current round/spawn; countdown releases input once; cars, names and progress remain visible | While driving 1-01, both clients logged 30 visible remote-car frames at positions between moving snapshots |
+| Finish and replay | Finish produces one result per player; returning to lobby allows a second race | The worker accepted the host's physical finish on 2-13s once. Both clients saw the ballot and started a second race on the winning track, 1-04 |
+| Recovery | Retry/death obey mode; disconnect, worker replacement and rejoin cannot reuse stale round/spawn authority | Both clients received fresh Retry spawns after pressing R. An eliminated One Life guest used both camera modes, then left and rejoined the live race as a spectator without receiving a spawn |
 | Native lifetime | Travel/world replacement, pause/menu interaction and leaving restore input/collision; no stale UObject faults | Main menu, Settings and campaign 1-01 load/reset/pause/return passed with rebuilt menu handles; race collision and broader travel coverage remain |
-| Runtime ownership | Package/install preserve separately installed official UE4SS v3.0.1, proxy and existing configuration | Installer fixture plus package inspection |
+| Runtime ownership | Package/install preserve separately installed official UE4SS v3.0.1, proxy and existing configuration | Package build and installer preservation fixture passed on 2026-11-13 |
 
 Offline FFI stubs, a successful DLL link and a legacy relay smoke do not
 prove these gates.
@@ -35,8 +35,9 @@ The master and its managed workers listen only on loopback in this mode.
 
 In the first window, open Multiplayer and create a lobby. Pick a map from the
 six-tile pages with the game's installed thumbnails. In the second window, enter the lobby code, or make the lobby
-public and join it from the browser. Both players click Ready; the owner starts
-the match. Use Escape during the race to check that the menu opens and the
+public and join it from the browser. In One Life, both players click Ready.
+In Retry, both players can join and the owner can start without Ready clicks.
+Use Escape during the race to check that the menu opens and the
 other player's simulation still advances. At Results, both players see the
 same server ballot; vote and verify both clients load the winning map.
 
@@ -50,6 +51,9 @@ for the native level and current-world start actor. Each client checks its
 installed CSV against the server's SHA-256 before travel. Neodash's
 `startLine_C.calculateSpawnLocation` gives the actual car spawn, which can be
 above the CSV's start actor. The server still authorizes the round and spawn.
+For a second race, the client returns to Neodash's main menu to invoke the
+same campaign loader again. The multiplayer room stays connected across that
+world change.
 
 The loopback catalog uses real CSV markers and deliberately coarse finish
 envelopes for local testing. The native finish event must still fire. These
@@ -64,14 +68,16 @@ pwsh -NoProfile -File tools/verify-prototype.ps1 -Offline -Native
 
 The script stops on the first failed command, writes a structured report to
 `build/prototype/verification.json`, and never launches or deploys to Neodash.
-`-Offline` applies to Cargo tests/lint; native SDK preparation still needs its
-pinned cached artifacts or network access. Omit `-Native` for core checks only.
+`-Offline` applies to Cargo tests and lint. Native SDK preparation still needs
+its pinned cached artifacts or network access. `-Native` also runs the campaign
+receipt fixtures, which require PowerShell 7.4 or newer.
 The report always leaves native game verification false.
 
 The managed interoperability check uses two production Rust NetworkManagers,
 the real Rust master signer, worker bootstrap and admission confirmation.
-It covers countdown, grants, clock sync, correction, finish/results and signed
-reconnect. Its fixture supplies native content/anchor/finish readiness; it does
+It covers countdown, grants, clock sync, correction, finish/results, signed
+reconnect and a vote that rotates both clients into the next race. Its fixture
+supplies native content, anchor and finish readiness. It does
 not prove real map loading, Steam authentication or Unreal physics. The fixture
 uses the operator's explicit loopback-only development authentication.
 Protocol v12 carries the assigned starting slot and the shared race time of
@@ -112,9 +118,9 @@ $runDirectory = Join-Path $PWD "build/native-campaign/$run"
 pwsh -NoProfile -File tools/run-native-campaign.ps1 -RunId $run -RunDirectory $runDirectory
 ```
 
-Each client writes its own receipt log in the run directory. The report covers
-two-client map loading and spawning. The race checks below
-cover finishing, Retry, One Life, Escape, and remote motion.
+Each client writes its own receipt log in the run directory once the race
+starts and the other player's car exists in the game world. The race checks
+below cover finishing, Retry, One Life, Escape, and visual interpolation.
 
 ```powershell
 cargo run --locked --bin catalog_inventory -- campaign `

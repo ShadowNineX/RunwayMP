@@ -1,5 +1,72 @@
 # Native multiplayer menu regression checks
 
+## All 73 campaign maps (2026-11-13)
+
+With development DLL `23E0C2A2C68E` and UE4SS 3.0.1, the same two Neodash
+processes started on all 73 built-in tracks. Each verified its map revision
+and native start, applied the server spawn, entered Racing, and detected the
+other car's visible mesh. The campaign run `native-20261113-052334` recorded
+146 valid spawn receipts. The controller completed all maps. The report reader
+initially failed because Windows required a shared open on the live logs.
+After that fix the validator accepted the original receipts with no errors.
+
+This run covers repeated track loading and car presence. It did not drive to
+each finish or measure how smoothly a moving remote car appeared.
+
+## Late join and native replay (2026-11-13)
+
+On development DLL `754A3B10531F`, one client started S-04 (`space1-05`)
+before the other entered the room code. The guest loaded the same track and
+applied its first spawn about 21 seconds into the race. Both clients created
+the other player's car. R gave both a second spawn; the host had fallen off
+the track before resetting. After the timer expired, both saw the same six
+voting thumbnails and the host's Replay vote. Both returned to the two-player
+lobby with S-04 selected, and starting again applied fresh spawns to both in
+the new map epoch. This run did not test crossing the finish line.
+
+On 1-01 in the same build, the stock Escape menu stayed visible while the
+world resumed and the Deleter forced another spawn. Clicking its Main Menu
+action exposed a stale multiplayer session and respawn HUD after travel.
+On installed development DLL `F543BB9A9109`, Escape > Main Menu left the
+session and removed the stale HUD. Stock Settings and Multiplayer both
+accepted mouse clicks after travel. Reopening Multiplayer showed its browser,
+and the code for the now-empty room returned “room not found.”
+
+## Native interpolation and One Life reconnect (2026-11-13)
+
+On development DLL `492C0C4F6F95`, both clients loaded 1-01 in One Life.
+The motion probe recorded 30 frames per window where the visible remote
+actor's actual position matched the sampled position between two moving
+snapshots. A native trap death eliminated the guest. The host received the
+crash, and the guest saw only the live car and switched between Player view
+and Free look. R did not respawn the guest, and Escape kept the stock menu
+open while the race continued. In a second race, the eliminated guest used
+Escape > Main Menu, then joined the running room again. The same client
+loaded 1-01, acquired the live racer’s camera, and received no new spawn.
+Receipts and logs are in `build/native-campaign/native-race-20261113-b`.
+
+## Native finish and next-map vote (2026-11-13)
+
+The first physical finish attempt opened Neodash's single-player completion
+screen, displayed world rank 1, and wrote the regular profile's progress save.
+The multiplayer worker received no finish, and external submission could not
+be confirmed. Subsequent finish runs used a separate Unreal user directory for
+each client and disabled Steam integration for those clients.
+
+On development DLL `F0C87382EE2C`, both clients loaded 2-13s (`level2-05s`).
+The development fixture gave the host one native physics impulse before the
+stock finish portal. Crossing it invoked the native finish function, and the
+worker accepted one result for the current player and spawn generation. The
+host saw Finished, and neither isolated progress save changed. Both clients
+received the ballot, voted for 1-04, and applied fresh spawns on that track
+(`demoMap3`) in the next map epoch. Logs are in
+`build/native-campaign/native-finish-20261113-d`.
+
+The installed development DLL `AA7D3CA54BB1` repeated the physical finish and
+worker acceptance. Both isolated progress saves matched their pre-finish
+hashes, and the regular profile matched its hash after the first test. Logs
+are in `build/native-campaign/native-finish-20261113-f`.
+
 ## Protocol v12 Retry verification (2026-11-13)
 
 The `19A2F6F2ED28` development DLL was installed against the local v12
