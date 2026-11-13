@@ -18,7 +18,7 @@ cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Run the complete prototype workflow, including Go services and native packaging:
+Run the complete prototype workflow, including the Rust server and native packaging:
 
 ```powershell
 pwsh -NoProfile -File tools/verify-prototype.ps1 -Offline -Native

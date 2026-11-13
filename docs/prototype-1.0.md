@@ -1,28 +1,60 @@
 # 1.0 prototype milestone
 
-Goal: two players can complete managed multiplayer races across all default
-campaign maps and online maps provided by the configured CustomServer, return
-to the lobby and race again without restarting Neodash.
+The first prototype targets two Neodash clients on one PC, one loopback
+master and the built-in campaign. The master starts its managed race worker
+automatically. Custom maps are deferred until built-in racing and syncing work.
 This milestone does not change the existing package version or claim a release.
 
 ## Acceptance gates
 
 | Gate | Required evidence | Current status |
 | --- | --- | --- |
-| Campaign coverage | Enumerate every default campaign map with its real native ID/content; exercise native loading across the catalog | Inventory tool finds 73 installed campaign candidates; native metadata/loading verification pending |
-| CustomServer online maps | Integrate the actual server listing/download contract, preserve content identity across clients, support refresh and native CSV loading | Inventory, catalog publication, immutable hosting and paged picker implemented; reviewed native metadata and game verification pending |
-| Build and regression checks | Rust tests/lint; Go tests/race/vet; pinned native DLL build; installer preservation | Run `tools/verify-prototype.ps1 -Native` and retain its report |
+| Campaign coverage | Every track in the cooked campaign selector is available by default; test native loading | 73 IDs and titles are bundled; the launcher builds the catalog from the installed CSVs. All-map live coverage remains to test |
+| Map selection and voting | Owner can select a track; both clients receive the same server ballot and load its winner | Lobby picker pages through six maps at a time. The server freezes six eligible candidates after each local campaign race and resolves votes before rotating |
+| Escape during racing | Escape menu remains interactive without freezing the shared race | The active managed race intercepts the native pause handler and opens the RunwayMP race menu. Live pause/sync confirmation is separate |
+| Build and regression checks | Rust workspace tests/lint; Rust operator smoke; pinned native DLL build; installer preservation | Run `tools/verify-prototype.ps1 -Native` and retain its report |
 | Room lifecycle | Two game clients authenticate, create/join one room, agree on map/rules and show both players | Two native Rust clients passed create/public discovery/join, shared map/Retry rules, 2/8 membership and leave reconciliation on 2026-10-28 using loopback development identities; production Steam flow remains to qualify |
-| Verified native travel | Both clients load the approved CSV/revision, verify the real start anchor, then become ready | Fresh game run and reviewed catalog required |
+| Verified native travel | Both clients load the server-selected CSV/revision, verify the live start marker, then become ready | Local catalog needs no manually approved coordinates. Fresh two-client game run required |
 | Synchronized race | Server grants the current round/spawn; countdown releases input once; cars, names and progress remain visible | Fresh two-client game run required |
 | Finish and replay | Finish produces one result per player; returning to lobby allows a second race | Fresh two-race game run required |
 | Recovery | Retry/death obey mode; disconnect, worker replacement and rejoin cannot reuse stale round/spawn authority | Automated regressions plus fresh game run required |
 | Native lifetime | Travel/world replacement, pause/menu interaction and leaving restore input/collision; no stale UObject faults | Main menu, Settings and campaign 1-01 load/reset/pause/return passed with rebuilt menu handles; race collision and broader travel coverage remain |
 | Runtime ownership | Package/install preserve separately installed official UE4SS v3.0.1, proxy and existing configuration | Installer fixture plus package inspection |
 
-The goal stays open until the required native evidence exists. Offline FFI
-stubs, a successful DLL link and a legacy relay smoke do not prove these gates.
+Offline FFI stubs, a successful DLL link and a legacy relay smoke do not
+prove these gates.
 In particular, a test-supplied readiness flag is not proof of native travel.
+
+## Two clients on one PC
+
+With the official UE4SS v3.0.1 runtime installed and Neodash closed, run
+`task dev INSTANCES=2`. It packages and installs the client, launches one
+loopback master and opens two Neodash windows. The default catalog is built
+from the installed campaign files, so no catalog path or download is needed.
+The master and its managed workers listen only on loopback in this mode.
+
+In the first window, open Multiplayer and create a lobby. Pick a map from the
+six-tile pages with the game's installed thumbnails. In the second window, enter the lobby code, or make the lobby
+public and join it from the browser. Both players click Ready; the owner starts
+the match. Use Escape during the race to check that the menu opens and the
+other player's simulation still advances. At Results, both players see the
+same server ballot; vote and verify both clients load the winning map.
+
+The FModel campaign widget `WIDGET_campaign2` supplies the 73 real track IDs,
+display names and grid coordinates in `config/campaign-identities.json`.
+Loose CSVs outside that selector include menu scenes, old maps and user/test
+files and are not imported as campaign tracks. The game exposes
+`mapSaverAndLoader_C.loadLevelFromIndexOrName(index, levelName, levelId)`;
+the client passes the chosen native name and its cooked `levelID`, then waits
+for the native level and current-world start actor. Each client checks its
+installed CSV against the server's SHA-256 before travel. Neodash's
+`startLine_C.calculateSpawnLocation` gives the actual car spawn, which can be
+above the CSV's start actor. The server still authorizes the round and spawn.
+
+The loopback catalog uses real CSV markers and deliberately coarse finish
+envelopes for local testing. The native finish event must still fire. These
+entries are rejected by the public catalog validator. Public hosting still
+requires reviewed native geometry and an explicitly supplied approved catalog.
 
 ## Repeatable automated checks
 
@@ -37,16 +69,52 @@ pinned cached artifacts or network access. Omit `-Native` for core checks only.
 The report always leaves native game verification false.
 
 The managed interoperability check uses two production Rust NetworkManagers,
-the real Go platform signer, worker bootstrap and master admission confirmation.
+the real Rust master signer, worker bootstrap and admission confirmation.
 It covers countdown, grants, clock sync, correction, finish/results and signed
 reconnect. Its fixture supplies native content/anchor/finish readiness; it does
-not prove real map loading, Steam authentication or Unreal physics. Fixture
-authentication lives only in Go test sources and is not part of the operator.
-Protocol v9 withdraws native readiness reliably: staging grants are invalidated
-on withdrawal, and a racer that loses readiness waits for the next round.
-Deploy matching client and server builds; older protocol versions are rejected.
+not prove real map loading, Steam authentication or Unreal physics. The fixture
+uses the operator's explicit loopback-only development authentication.
+Protocol v12 carries the assigned starting slot and the shared race time of
+each spawn grant. Deploy matching client and server builds.
+
+The prototype runs one race per map. The host can start Retry once a racer
+connects. A crash automatically returns that racer to their assigned start
+with a fresh personal Deleter. R also requests a reset. In One Life, racers
+ready up before the match and can spectate after elimination.
+Leaving during the race forfeits an unfinished life and reconnecting restores
+the server's round state. Neodash's stopwatch is synchronized to the worker's
+race start and is shown in the official build. Each Deleter can affect only
+its owning racer. After Retry, it starts a fresh chase from that racer's
+server-authorized spawn time while the stopwatch continues running. Voting opens for 30 seconds
+once the race ends. The ballot offers up to six shuffled alternatives and a
+separate vote to replay the current map. An empty ballot advances to a
+different map when one is available.
 
 ## Map source inventory
+
+For a native campaign coverage session, install the development client and
+use PowerShell 7.4 or newer. Choose a new run ID each time and use that ID and
+directory in both PowerShell windows. Continue past Neodash's startup screen
+in both clients. The controller then opens a Retry room per map and waits for
+the two clients' native spawn receipts.
+
+```powershell
+$run = 'campaign-01'
+$runDirectory = Join-Path $PWD "build/native-campaign/$run"
+$catalog = 'dist/dev/local-campaign-catalog.json'
+pwsh -NoProfile -File tools/dev.ps1 -Instances 2 -CatalogPath $catalog `
+  -CampaignRunId $run -CampaignRunDirectory $runDirectory
+```
+
+```powershell
+$run = 'campaign-01'
+$runDirectory = Join-Path $PWD "build/native-campaign/$run"
+pwsh -NoProfile -File tools/run-native-campaign.ps1 -RunId $run -RunDirectory $runDirectory
+```
+
+Each client writes its own receipt log in the run directory. The report covers
+two-client map loading and spawning. The race checks below
+cover finishing, Retry, One Life, Escape, and remote motion.
 
 ```powershell
 cargo run --locked --bin catalog_inventory -- campaign `
@@ -113,7 +181,7 @@ cargo run --locked --bin catalog_build -- `
   --content-base-url https://maps.example.com > build/prototype/catalog.json
 ```
 
-The origin above is an operator placeholder. The Go master can serve verified,
+The origin above is an operator placeholder. The Rust master can serve verified,
 approved online bytes at `/v1/content/<sha256>` using `--content-dir` and
 `--content-budget-bytes` (default 1 GiB). Cache filenames are plain lowercase
 SHA-256 values. Bytes are checked and frozen at startup; unknown hashes are not
@@ -129,9 +197,9 @@ an explicit 8192-entry limit. It does not truncate to 512 maps. The client cache
 reclaims only verified mod-owned content, protects the current native map and
 preserves edited or unrelated files.
 
-`tests/catalog_pipeline.ps1` exercises the real Rust compiler, Go content route,
+`tests/catalog_pipeline.ps1` exercises the real catalog compiler, Rust content route,
 managed room manifest and local launcher reuse with synthetic bounds. It also
-checks that stopping the master releases its child worker's UDP port. It uses
+checks that stopping the master releases its room worker's UDP port. It uses
 temporary game-directory fixtures and supplies no native qualification.
 
 ## Passive native metadata capture
@@ -158,23 +226,17 @@ relevant redacted client/worker logs. Exercise two consecutive races, a retry,
 a leave/rejoin and a map transition. Record failures as failures; no invented
 coordinates, placeholder approved catalog or historical C++ qualification.
 
-The prototype targets two players and both requested map sources. Catalog
-entries must reflect actual content; do not silently omit a campaign map or
-label an online map playable based only on its successful download. Keep the
-CustomServer implementation outside this repository and integrate its API.
-Public hosting, ranked integrity and large-player performance qualification
-remain outside this milestone.
+The first prototype targets two players on the built-in campaign. CustomServer
+integration, public hosting, ranked integrity and large-player performance
+qualification remain outside this test pass.
 
 ## Remaining qualification work
 
-1. Join the campaign/online candidate inventories to reviewed native start,
-   rotation and finish metadata. Candidates are not approved catalog entries.
-2. Verify the native loader and passive observer in Neodash for both map sources,
-   then exercise the reviewed catalog across all default campaign maps and the
-   online inventory. No live online inventory was bulk-downloaded during tests.
-3. Complete the fresh two-game acceptance gates above, including two successive
-   races, staging cancellation, a live readiness loss, leave/rejoin and map travel.
+1. Verify two clients reach the selected built-in track and complete a race.
+2. Verify remote motion during racing and with Escape open, then vote and
+   complete a second race on the winning map.
+3. Exercise the remaining campaign maps, staging cancellation, readiness
+   loss and leave/rejoin. Qualify custom maps separately after that.
 
-The goal remains active until those gates are backed by evidence. The current
-automated verification report and inventory files are local build artifacts,
-not a release or a claim that every map is playable.
+The automated verification report and inventory files are local build
+artifacts. They do not establish that every map is playable in multiplayer.

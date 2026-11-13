@@ -1,5 +1,86 @@
 # Native multiplayer menu regression checks
 
+## Protocol v12 Retry verification (2026-11-13)
+
+The `19A2F6F2ED28` development DLL was installed against the local v12
+master. Both Neodash clients loaded 1-01 and saw each other's car. With the
+Deleter enabled, both clients received and applied replacement spawn grants
+while idling at the start. Pressing R in each window also produced a new
+spawn. Each replacement reset the Deleter schedule from the worker's grant
+time, and both clients recreated the remote car after its crash. Later
+Deleter deaths were approximately six seconds apart for the idle cars.
+The native Escape menu remained open through a further crash and respawn,
+and Resume returned to the live track.
+
+## Lobby layout and map rotation checks (2026-11-13)
+
+Neodash's exported `DefaultEngine.ini` uses the shortest viewport side for
+UMG DPI scaling. The campaign menu groups controls in safe-zone ScaleBoxes,
+and the level preview uses a fixed SizeBox inside a ScaleBox. The multiplayer
+panel fits into the live DPI-adjusted viewport and keeps the 3×2 grid and
+pagination above its persistent footer.
+
+The installed development DLL (`4AEF77917184`) showed all six thumbnails,
+the single-line page count and the full lobby status at 640×360 and after
+maximizing the same window. Next advanced the page and restoring the small
+window kept that page visible. The two-player roster fit at 640×360, the host
+saw the guest become Ready, and only the host saw Start match.
+
+In the One Life retest, one of three racers disconnected and the two
+remaining racers reached Results. Both recorded the H-04 vote, returned to
+a 2/8 lobby, readied and started the next race. Both loaded H-04, but the
+spawn grant timed out. This run verifies the lobby cleanup and map rotation.
+The following build waits for Neodash's native reset handoff before reporting
+Ready. With that build, both Retry clients loaded H-04 from the main menu
+and showed the other car on the starting grid. Both reached Results with
+six voting previews and received the two Replay votes. Starting the replay
+timed out on both clients because the native pawn remained dead. A separate
+trial using Neodash's `replayLevel` event produced a repeated death loop
+with the Deleter enabled and was reverted. Retry after death and reliable
+second-round spawning remain open.
+
+## Spectator camera verification (2026-11-13)
+
+Three Neodash clients loaded 1-01 in One Life using UE4SS 3.0.1 and the
+local v11 Rust server. The development crash action eliminated player 2.
+Both live clients logged that crash, and player 2 saw player 1 from above
+and behind the car. R switched the camera from player 1 to player 3. F
+entered Free look, mouse movement orbited the car, and F restored Player
+view. Escape kept the native menu open while the spectated race continued.
+After player 3 disconnected, the camera automatically returned to player 1.
+The spectator and host both reached Results, saw the replay vote, and
+returned to the lobby. The disconnected slot remained in Connecting state
+and blocked a new start in that lobby, so a second spawn was not verified.
+
+The managed smoke also asserted that the eliminated client receives the
+exact camera sample sent by a live racer. Camera interpolation tests cover
+origin changes, FOV, yaw wrapping, camera cuts and spawn boundaries. The
+native run used mouse and keyboard.
+
+## Two-client race verification (2026-11-13)
+
+With the pinned UE4SS 3.0.1 runtime and a local protocol v10 master, the lobby
+listed 73 campaign maps. The host started 1-01 in both windows. R returned a
+racer that had moved down the track to the starting area. Escape kept the
+native menu open, and the car was farther down the track on Resume. A second
+client also joined a running race and loaded 1-01 from the main menu.
+
+A later development DLL created a remote car in both clients. The host saw
+the other car alongside its own before and during Retry. The One Life test
+blocked R before elimination, and both clients logged playing a received
+remote crash. Both racers were eliminated close together, so this run did
+not verify a lasting spectator camera or switching between live racers.
+
+The two clients joined with a randomly generated lobby code entered in
+lowercase. Results showed six campaign thumbnails and the Replay control.
+One client voted to replay and the other received the vote count. The local
+ENet/HTTP fixture separately verifies One Life reconnect and crash authority,
+mid-race admission, and clock agreement across Retry.
+
+The compact roster was checked in both 640×360 windows. Both player rows
+were visible above the race controls, and the host saw the guest's Ready
+change while remaining Not ready. The guest had no Start match control.
+
 ## Rust client verification (2026-10-28)
 
 Computer Use exercised the installed Rust client against the user's official
@@ -198,7 +279,7 @@ draft: its zero start/finish coordinates are not approved for racing.
 ## Rust prototype qualification checklist (2026-10-28)
 
 The historical C++ checks above do not qualify the Rust package. Record its
-DLL hash and use the matching protocol v9 master and worker builds.
+DLL hash and use the matching protocol v10 master and worker builds.
 
 1. With the game closed, install the packaged RunwayMP client. Preserve the
    separately installed official UE4SS v3.0.1 runtime and proxy.
