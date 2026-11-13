@@ -18,7 +18,6 @@ Intermediates/
 
 # IDE / Editor configuration
 .vscode/*
-!.vscode/settings.json
 !.vscode/tasks.json
 .vs/
 .idea/
