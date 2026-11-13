@@ -157,11 +157,17 @@ impl MenuManager {
         room_name: &str,
         map_id: &str,
         revision: &str,
+        qualification_one_life: Option<bool>,
     ) -> Result<bool, String> {
         if self.faulted {
             return Err("Unreal integration stopped".into());
         }
         if !self.view.open {
+            // During startup Neodash briefly uses GameModeSinglePlayer without
+            // a playable map. Wait for the native menu before opening a room.
+            if !self.renderer.main_menu_available() {
+                return Ok(false);
+            }
             let local_config = bounded_configuration(&self.mod_root.join("client.json"))
                 .ok()
                 .and_then(|value| serde_json::from_str::<Json>(&value).ok())
@@ -200,8 +206,11 @@ impl MenuManager {
         if self.room_id.is_empty() {
             if host && self.catalog.contains_key(&selected) {
                 self.send("create", "POST", "/v1/rooms", json!({
-                    "name": room_name, "public": true, "mode": "retry", "deleter_enabled": true,
-                    "allow_join_in_progress": false, "playlist": [{"id": map_id, "revision": revision}],
+                    "name": room_name, "public": true,
+                    "mode": if qualification_one_life == Some(true) { "one_life" } else { "retry" },
+                    "deleter_enabled": qualification_one_life.is_none(),
+                    "allow_join_in_progress": qualification_one_life.is_some(),
+                    "playlist": [{"id": map_id, "revision": revision}],
                 }));
             } else if !host
                 && let Some(room) = self
@@ -231,6 +240,13 @@ impl MenuManager {
             .filter(|member| member.admitted)
             .count()
             == 2;
+        if qualification_one_life == Some(true)
+            && self.view.lobby.editable
+            && both_admitted
+            && !self.view.lobby.ready
+        {
+            self.action(network, Action::new(ActionKind::SetReady));
+        }
         if host && self.view.lobby.can_start && both_admitted {
             self.action(network, Action::new(ActionKind::StartMatch));
         }
@@ -251,9 +267,11 @@ impl MenuManager {
             Some(_) => self.content.confirm_no_native_level(),
         }
     }
-    pub fn close_for_native_main_menu(&mut self) {
-        if self.view.open {
-            self.native.close();
+    pub fn leave_for_native_main_menu(&mut self, network: &mut NetworkManager) {
+        if self.view.open && !self.leaving {
+            crate::unreal::log("Leaving multiplayer through Neodash's Main Menu.");
+            self.renderer.recreate_main_button();
+            self.leave(network);
         }
     }
 

@@ -268,10 +268,10 @@ function Test-SpawnReceipt {
             return $false
         }
     }
-    if (-not (Has-Property $Payload 'server_phase') -or [string]$Payload.server_phase -cnotin @('staging', 'countdown', 'racing')) {
+    if (-not (Has-Property $Payload 'server_phase') -or [string]$Payload.server_phase -cne 'racing') {
         return $false
     }
-    foreach ($field in @('player_id', 'map_epoch', 'round_id', 'spawn_generation')) {
+    foreach ($field in @('player_id', 'remote_player_id', 'map_epoch', 'round_id', 'spawn_generation')) {
         [UInt64]$number = 0
         if (-not (Has-Property $Payload $field) -or -not [UInt64]::TryParse([string]$Payload.$field, [ref]$number) -or $number -eq 0) {
             return $false
@@ -339,6 +339,10 @@ function Get-MapState {
     }
     if (@($matchedSpawns | ForEach-Object player_id | Sort-Object -Unique).Count -ne 2) {
         return [pscustomobject]@{ state = 'error'; problem = 'host and guest spawn receipts used the same player_id'; pids = @($rolePids.Values) }
+    }
+    if ([string]$matchedSpawns[0].remote_player_id -cne [string]$matchedSpawns[1].player_id -or
+        [string]$matchedSpawns[1].remote_player_id -cne [string]$matchedSpawns[0].player_id) {
+        return [pscustomobject]@{ state = 'error'; problem = 'each client must observe the other racer'; pids = @($rolePids.Values) }
     }
     foreach ($field in @('room_id', 'worker_instance_id', 'map_epoch', 'round_id')) {
         if (@($matchedSpawns | ForEach-Object { $_.$field } | Sort-Object -Unique).Count -ne 1) {

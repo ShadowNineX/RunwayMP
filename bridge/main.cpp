@@ -12,6 +12,7 @@
 #include <Unreal/UObject.hpp>
 #include <Unreal/UFunction.hpp>
 #include <Unreal/FFrame.hpp>
+#include <Unreal/UnrealVersion.hpp>
 #include <Unreal/UClass.hpp>
 #include <Unreal/UScriptStruct.hpp>
 #include <Unreal/World.hpp>
@@ -43,7 +44,7 @@
 // Rust owns all behaviour.  These calls are deliberately small and have no
 // C++ game/menu/network policy hidden behind them.
 extern "C" void runwaymp_tick(std::uint64_t monotonic_ms);
-extern "C" bool runwaymp_event(std::uint64_t object, const char* function_name);
+extern "C" bool runwaymp_event(std::uint64_t object, const char* function_name, bool guarded);
 extern "C" void runwaymp_shutdown();
 extern "C" bool runwaymp_shutdown_complete();
 extern "C" void runwaymp_fault();
@@ -80,8 +81,8 @@ std::atomic_bool g_uninstall_cleanup_complete{false};
 
 // Keep SEH in trivial leaf functions. MSVC rejects __try in functions that
 // own C++ objects, and these leaves keep unwinding rules out of the bridge.
-bool safe_rust_event(std::uint64_t object, const char* name, bool* suppress) {
-    __try { *suppress = runwaymp_event(object, name); return true; }
+bool safe_rust_event(std::uint64_t object, const char* name, bool guarded, bool* suppress) {
+    __try { *suppress = runwaymp_event(object, name, guarded); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool safe_rust_tick(std::uint64_t ms) {
@@ -528,6 +529,53 @@ void tick_from_game_thread(bool wake = false);
 std::mutex g_hook_lock;
 std::vector<HookEntry> g_function_hooks;
 
+struct ScriptGuardEntry {
+    CheckedWeakObject function{};
+    std::uintptr_t address{};
+};
+// This registry is populated and inspected only on the game thread. It is
+// separate from the native FuncPtr hooks because the Blueprint VM can call
+// script functions directly without going through that pointer.
+std::vector<ScriptGuardEntry> g_script_guards;
+
+void guard_script_call_impl(UObject* context, FFrame& stack) {
+    const bool dispatch = g_events.load(std::memory_order_relaxed);
+    const bool faulted = g_faulted.load(std::memory_order_relaxed);
+    if ((!dispatch && !faulted) || !on_game_thread() || g_script_guards.empty()) return;
+    auto* function = stack.Node();
+    const auto address = reinterpret_cast<std::uintptr_t>(function);
+    const auto found = std::find_if(g_script_guards.begin(), g_script_guards.end(), [address](const auto& entry) {
+        return entry.address == address;
+    });
+    if (found == g_script_guards.end() || found->function.Get() != function || !safe_object(context)) return;
+    // Only registered void script functions with a real script frame can be
+    // short-circuited. This substitutes an immediate return for this frame;
+    // the UFunction's bytecode stays intact for later calls and singleplayer.
+    const auto& code = function->GetScript();
+    if (code.Num() == 0 || stack.Code() != code.GetData()) return;
+    bool suppress = faulted;
+    if (!faulted) {
+        const auto name = narrow(function->GetName());
+        if (!safe_rust_event(retain(context), name.c_str(), true, &suppress)) {
+            suppress = true;
+            fault_once();
+        }
+    }
+    if (suppress) {
+        static std::uint8_t return_void[]{EX_Return, EX_Nothing, EX_EndOfScript};
+        if (Version::IsBelow(5, 1)) {
+            reinterpret_cast<FFrame_50_AndBelow*>(&stack)->Code = return_void;
+        } else {
+            reinterpret_cast<FFrame_51_AndAbove*>(&stack)->Code = return_void;
+        }
+    }
+}
+
+void guard_script_call(UObject* context, FFrame& stack) {
+    __try { guard_script_call_impl(context, stack); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { fault_once(); }
+}
+
 void hook_dispatch(UObject* context, FFrame& stack, void* result) {
     UFunction* function = stack.CurrentNativeFunction();
     if (!function) function = stack.Node();
@@ -549,7 +597,7 @@ void hook_dispatch(UObject* context, FFrame& stack, void* result) {
         GetCurrentThreadId() == g_game_thread_id.load() && safe_object(context) && function) {
         const auto name = function->GetName();
         std::string utf8_name = narrow(name);
-        if (!safe_rust_event(retain(context), utf8_name.c_str(), &suppress)) fault_once();
+        if (!safe_rust_event(retain(context), utf8_name.c_str(), false, &suppress)) fault_once();
     }
     if (!suppress && original) original(context, stack, result);
     if (wake_after) tick_from_game_thread(true);
@@ -586,6 +634,7 @@ bool restore_function_hooks() {
 bool cleanup_from_game_thread() {
     __try {
         release_all_frames();
+        g_script_guards.clear();
         return restore_function_hooks();
     } __except (EXCEPTION_EXECUTE_HANDLER) { fault_once(); return false; }
 }
@@ -657,10 +706,12 @@ public:
             }
             tick_from_game_thread();
         });
-        // Event policy is intentionally delivered only by rm_hook's exact
-        // UFunction trampoline. Global ProcessEvent callbacks cannot suppress
-        // calls and turn every engine event into an FFI/handle-table hot path.
+        // Only exact registered functions reach Rust for event policy. The
+        // global ProcessEvent callback only drives the game-thread tick.
         Hook::RegisterProcessEventPostCallback([](auto*, auto*, void*) { tick_from_game_thread(); });
+        Hook::RegisterProcessLocalScriptFunctionPreCallback([](auto* context, auto& stack, void*) {
+            guard_script_call(context, stack);
+        });
         Hook::RegisterAActorTickPostCallback([](auto*, float) {
             DWORD none{};
             if (g_game_thread_id.compare_exchange_strong(none, GetCurrentThreadId())) {
@@ -1111,7 +1162,7 @@ void rm_log_impl(const char* message) {
     RC::Output::send(STR("[RunwayMP] {}\n"), wide(message));
 }
 
-bool rm_hook_impl(const char* class_name, const char* function_name, bool wake_after) {
+bool rm_hook_impl(const char* class_name, const char* function_name, bool wake_after, bool script_guard = false) {
     const auto class_path = wide(class_name);
         const auto function_wide = wide(function_name);
         if (class_path.empty() || function_wide.empty()) return false;
@@ -1126,6 +1177,21 @@ bool rm_hook_impl(const char* class_name, const char* function_name, bool wake_a
             }
         }
         if (!function) return false;
+        if (script_guard) {
+            if (!Hook::StaticStorage::ProcessLocalScriptFunctionDetour || function->GetScript().Num() == 0 || function->GetReturnProperty()) return false;
+            const auto address = reinterpret_cast<std::uintptr_t>(function);
+            const auto existing = std::find_if(g_script_guards.begin(), g_script_guards.end(), [address](const auto& entry) {
+                return entry.address == address;
+            });
+            if (existing != g_script_guards.end() && existing->function.Get() == function) return true;
+            ScriptGuardEntry entry{};
+            entry.address = address;
+            entry.function = function;
+            if (entry.function.Get() != function) return false;
+            if (existing == g_script_guards.end()) g_script_guards.push_back(entry);
+            else *existing = entry;
+            return true;
+        }
         std::scoped_lock lock(g_hook_lock);
         const auto existing = std::find_if(g_function_hooks.begin(), g_function_hooks.end(), [function](const HookEntry& entry) {
             return entry.function.Get() == function;
@@ -1154,7 +1220,10 @@ void rm_unhook_all_impl() {
     // Uninstall defers restoration to tick_from_game_thread; callers outside
     // that lifecycle simply make the pinned trampolines inert.
     g_events.store(false);
-    if (on_game_thread()) restore_function_hooks();
+    if (on_game_thread()) {
+        g_script_guards.clear();
+        restore_function_hooks();
+    }
 }
 
 // Every exported engine entrypoint is a no-unwind SEH leaf.  Implementations
@@ -1279,6 +1348,10 @@ extern "C" void rm_log(const char* m) {
 extern "C" bool rm_hook(const char* c, const char* f, bool wake_after) {
     if (!on_game_thread()) return false;
     __try { return rm_hook_impl(c, f, wake_after); } __except (EXCEPTION_EXECUTE_HANDLER) { fault_once(); return false; }
+}
+extern "C" bool rm_guard_script(const char* c, const char* f) {
+    if (!on_game_thread()) return false;
+    __try { return rm_hook_impl(c, f, false, true); } __except (EXCEPTION_EXECUTE_HANDLER) { fault_once(); return false; }
 }
 extern "C" void rm_unhook_all() {
     if (!on_game_thread()) return;

@@ -629,6 +629,12 @@ pub fn hook(class: &str, function: &str, wake_after: bool) -> bool {
     };
     unsafe { ffi::rm_hook(class.as_ptr(), function.as_ptr(), wake_after) }
 }
+pub fn guard_script(class: &str, function: &str) -> bool {
+    let (Ok(class), Ok(function)) = (CString::new(class), CString::new(function)) else {
+        return false;
+    };
+    unsafe { ffi::rm_guard_script(class.as_ptr(), function.as_ptr()) }
+}
 pub fn unhook_all() {
     unsafe { ffi::rm_unhook_all() }
 }
@@ -723,6 +729,7 @@ mod ffi {
             cap: usize,
         ) -> bool;
         pub fn rm_hook(class: *const c_char, function: *const c_char, wake_after: bool) -> bool;
+        pub fn rm_guard_script(class: *const c_char, function: *const c_char) -> bool;
         pub fn rm_unhook_all();
     }
 }
@@ -832,6 +839,9 @@ mod ffi {
         false
     }
     pub unsafe fn rm_hook(_: *const c_char, _: *const c_char, _: bool) -> bool {
+        false
+    }
+    pub unsafe fn rm_guard_script(_: *const c_char, _: *const c_char) -> bool {
         false
     }
     pub unsafe fn rm_unhook_all() {}

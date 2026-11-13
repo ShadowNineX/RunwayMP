@@ -2,7 +2,7 @@
 use crate::{
     game::{
         EntityManager, NativeContentIdentity, NativeMapObserver, SPECTATOR_CAMERA_EVENT_POLICY,
-        managed_restart_input, native_car_death, native_deleter_check, native_load_finish,
+        managed_restart_input, native_car_death, native_deleter_check, native_finish_event,
         spectator_camera_input,
     },
     network::NetworkManager,
@@ -37,11 +37,10 @@ thread_local! {
 
 enum DeferredEvent {
     NativeReset,
-    NativeLoadFinish(Object),
     RestartInput,
     SpectatorCameraInput,
     NativeDeath(Object),
-    Finish,
+    Finish(Object),
     ReturnToMainMenu,
 }
 
@@ -88,18 +87,15 @@ impl Client {
             while let Some(event) = queue.borrow_mut().pop_front() {
                 match event {
                     DeferredEvent::NativeReset => self.entities.on_local_restart(),
-                    DeferredEvent::NativeLoadFinish(mode) => {
-                        self.entities.on_native_load_finish(mode)
-                    }
                     DeferredEvent::RestartInput => self.entities.enqueue_restart_input(),
                     DeferredEvent::SpectatorCameraInput => {
                         self.entities.enqueue_spectator_camera_input()
                     }
                     DeferredEvent::NativeDeath(car) => self.entities.enqueue_native_death(car),
-                    DeferredEvent::Finish => self.entities.enqueue_finish(),
+                    DeferredEvent::Finish(object) => self.entities.enqueue_finish(object),
                     DeferredEvent::ReturnToMainMenu => {
                         if self.network.is_managed_match() {
-                            self.menu.close_for_native_main_menu();
+                            self.menu.leave_for_native_main_menu(&mut self.network);
                         }
                     }
                 }
@@ -113,7 +109,7 @@ impl Client {
             .update(&mut self.network, self.entities.native_pause_open());
         #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
         if let Some(driver) = &mut self.campaign_driver {
-            driver.update(&mut self.menu, &mut self.network);
+            driver.update(&mut self.menu, &mut self.network, &mut self.entities);
         }
         #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
         self.dev_tools.update(
@@ -124,8 +120,12 @@ impl Client {
         if !self.failed {
             self.observer.update();
             self.entities.update(&mut self.network);
+            if self.entities.take_native_menu_exit() {
+                self.menu.leave_for_native_main_menu(&mut self.network);
+            }
             #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
             if let Some(driver) = &mut self.campaign_driver {
+                driver.drive_staged_finish(&self.network, &self.entities);
                 driver.record_spawn(&self.network, &self.entities, self.menu.dev_assignment());
             }
             let status = self.entities.game_status();
@@ -186,12 +186,18 @@ fn busy_suppression(class: &str, name: &str, flags: u32) -> bool {
         return true;
     }
     flags & 1 != 0
-        && class == "GameModeSinglePlayer_C"
-        && (name.eq_ignore_ascii_case("playerMapFinish")
-            || (flags & 8 == 0 && name.eq_ignore_ascii_case("LevelReset")))
+        && (native_finish_event(class, name)
+            || (class == "GameModeSinglePlayer_C"
+                && flags & 8 == 0
+                && name.eq_ignore_ascii_case("LevelReset")))
 }
 
-fn deferred_event(class: &str, name: &str, suppress: bool) -> Option<DeferredEvent> {
+fn deferred_event(
+    object: Object,
+    class: &str,
+    name: &str,
+    suppress: bool,
+) -> Option<DeferredEvent> {
     if suppress && spectator_camera_input(class, name) {
         Some(DeferredEvent::SpectatorCameraInput)
     } else if suppress && managed_restart_input(class, name) {
@@ -201,11 +207,8 @@ fn deferred_event(class: &str, name: &str, suppress: bool) -> Option<DeferredEve
         && name.eq_ignore_ascii_case("LevelReset")
     {
         Some(DeferredEvent::NativeReset)
-    } else if suppress
-        && class == "GameModeSinglePlayer_C"
-        && name.eq_ignore_ascii_case("playerMapFinish")
-    {
-        Some(DeferredEvent::Finish)
+    } else if suppress && native_finish_event(class, name) {
+        Some(DeferredEvent::Finish(object))
     } else {
         None
     }
@@ -225,7 +228,7 @@ fn queue_event(event: DeferredEvent) {
 /// # Safety
 /// The bridge supplies a valid NUL-terminated function name for this callback.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn runwaymp_event(handle: u64, name: *const c_char) -> bool {
+pub unsafe extern "C" fn runwaymp_event(handle: u64, name: *const c_char, guarded: bool) -> bool {
     if name.is_null() || SHUTDOWN.load(Ordering::Acquire) {
         return false;
     }
@@ -233,6 +236,9 @@ pub unsafe extern "C" fn runwaymp_event(handle: u64, name: *const c_char) -> boo
         let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
             return false;
         };
+        if FAULTED.load(Ordering::Acquire) {
+            return guarded;
+        }
         let object = Object(handle);
         if name == "ActuallyReturnToMenu" && object.class_name() == "pauseMenuWidget_C" {
             queue_event(DeferredEvent::ReturnToMainMenu);
@@ -249,10 +255,7 @@ pub unsafe extern "C" fn runwaymp_event(handle: u64, name: *const c_char) -> boo
                 if flags & 4 != 0 && native_car_death(&class, name) {
                     queue_event(DeferredEvent::NativeDeath(object));
                 }
-                if flags & 1 != 0 && native_load_finish(&class, name) {
-                    queue_event(DeferredEvent::NativeLoadFinish(object));
-                }
-                if let Some(event) = deferred_event(&class, name, suppress) {
+                if let Some(event) = deferred_event(object, &class, name, suppress) {
                     queue_event(event);
                 }
                 suppress
@@ -261,7 +264,7 @@ pub unsafe extern "C" fn runwaymp_event(handle: u64, name: *const c_char) -> boo
     }))
     .unwrap_or_else(|_| {
         FAULTED.store(true, Ordering::Release);
-        false
+        guarded
     })
 }
 

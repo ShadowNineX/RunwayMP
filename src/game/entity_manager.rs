@@ -5,7 +5,8 @@ use crate::protocol::{
     CameraPose, CarBumpPacket, PlayerPacket, SpawnGrantPacket, VehicleAnimation,
 };
 use crate::unreal::{
-    Arg, Object, Value, find, find_first, hook, load_asset, log, set_event_policy, spawn,
+    Arg, Object, Value, find, find_first, guard_script, hook, load_asset, log, set_event_policy,
+    spawn,
 };
 
 use super::{
@@ -30,10 +31,13 @@ const NATIVE_CAMERA_INPUT: &str = "InpActEvt_toggleSpectatorFreeLook_K2Node_Inpu
 const DELETER_DIFFICULTY: &str =
     "currentlLevelID.levelDestructionDifficulty_24_8EA1D3244DAE094ECBAE30B95D1A1896";
 const NATIVE_DELETER_CHECK: &str = "handleDeleter";
-const NATIVE_LOAD_FINISH: &str = "loadLevelFinish";
-const GAME_MODE_CLASS: &str = "/Game/game/GameModeSinglePlayer.GameModeSinglePlayer_C";
+const NATIVE_FINISH_CAR_EVENT: &str = "reachedFinishLine";
 pub(crate) const SPECTATOR_CAMERA_EVENT_POLICY: u32 = 16;
-const NATIVE_HOOKS: [(&str, &str); 14] = [
+const NATIVE_HOOKS: [(&str, &str); 15] = [
+    (
+        "/Game/vehicles/newCar/newCar.newCar_C",
+        NATIVE_FINISH_CAR_EVENT,
+    ),
     (
         "/Game/game/GameModeSinglePlayer.GameModeSinglePlayer_C",
         "playerMapFinish",
@@ -153,13 +157,14 @@ pub(crate) fn native_car_death(class: &str, name: &str) -> bool {
     class.eq_ignore_ascii_case("newCar_C") && name.eq_ignore_ascii_case("Death")
 }
 
-pub(crate) fn native_deleter_check(class: &str, name: &str) -> bool {
-    class.eq_ignore_ascii_case("newCar_C") && name.eq_ignore_ascii_case(NATIVE_DELETER_CHECK)
+pub(crate) fn native_finish_event(class: &str, name: &str) -> bool {
+    (class.eq_ignore_ascii_case("newCar_C") && name.eq_ignore_ascii_case(NATIVE_FINISH_CAR_EVENT))
+        || (class.eq_ignore_ascii_case("GameModeSinglePlayer_C")
+            && name.eq_ignore_ascii_case("playerMapFinish"))
 }
 
-pub(crate) fn native_load_finish(class: &str, name: &str) -> bool {
-    class.eq_ignore_ascii_case("GameModeSinglePlayer_C")
-        && name.eq_ignore_ascii_case(NATIVE_LOAD_FINISH)
+pub(crate) fn native_deleter_check(class: &str, name: &str) -> bool {
+    class.eq_ignore_ascii_case("newCar_C") && name.eq_ignore_ascii_case(NATIVE_DELETER_CHECK)
 }
 
 fn personal_deleter_owner(local_car: Object, car: Object, owner: Object) -> bool {
@@ -240,16 +245,10 @@ fn campaign_anchor_matches(marker: Vec3, expected_marker: Vec3, anchor: &Anchor)
         && anchor.position.distance(marker) <= 3_000.0
 }
 
-fn native_load_binding_matches(
-    session_id: &str,
-    map: &ApprovedMap,
-    requested: &str,
-    current_native_id: &str,
-) -> bool {
+fn native_load_binding_matches(session_id: &str, map: &ApprovedMap, requested: &str) -> bool {
     !session_id.is_empty()
         && map.content_verified
         && map.id == session_id
-        && map.native_id == current_native_id
         && requested == format!("{}:{}", map.native_id, map.content_hash)
 }
 
@@ -371,11 +370,16 @@ pub struct EntityManager {
     native_start_anchor_verified: bool,
     native_load_deadline: Option<Instant>,
     native_load_epoch: u32,
-    pending_load_finish: Object,
     replaced_start_line: Object,
     native_load_timed_out: bool,
     next_managed_travel_attempt: Option<Instant>,
     requested_travel: String,
+    return_to_menu_epoch: Option<u32>,
+    native_race_started: Option<(u32, u32)>,
+    next_main_menu_probe: Option<Instant>,
+    native_menu_exit_pending: bool,
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    dev_motion_probe: Option<(Instant, u32)>,
     last_travel_blocker: &'static str,
     pending_spawn: Option<PendingSpawn>,
     authorized_spawn: Option<(u32, u32)>,
@@ -462,11 +466,16 @@ impl Default for EntityManager {
             native_start_anchor_verified: false,
             native_load_deadline: None,
             native_load_epoch: 0,
-            pending_load_finish: Object::default(),
             replaced_start_line: Object::default(),
             native_load_timed_out: false,
             next_managed_travel_attempt: None,
             requested_travel: String::new(),
+            return_to_menu_epoch: None,
+            native_race_started: None,
+            next_main_menu_probe: None,
+            native_menu_exit_pending: false,
+            #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+            dev_motion_probe: None,
             last_travel_blocker: "",
             pending_spawn: None,
             authorized_spawn: None,
@@ -534,6 +543,10 @@ impl EntityManager {
         &self.status
     }
 
+    pub fn take_native_menu_exit(&mut self) -> bool {
+        std::mem::take(&mut self.native_menu_exit_pending)
+    }
+
     #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
     pub(crate) fn dev_spawn_applied(&self, round: u32, generation: u32) -> bool {
         self.status.gameplay_ready && self.authorized_spawn == Some((round, generation))
@@ -548,6 +561,24 @@ impl EntityManager {
     }
 
     #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn dev_campaign_remote_car(&self, epoch: u32, round: u32) -> Option<u32> {
+        if self.remotes.len() != 1 {
+            return None;
+        }
+        let (&id, remote) = self.remotes.iter().next()?;
+        let actor = self.actors.get(&id)?.object;
+        (remote.packet.map_epoch == epoch
+            && remote.packet.round_id == round
+            && remote.packet.spawn_generation == 1
+            && remote.last_received.elapsed() < Duration::from_millis(500)
+            && actor.valid()
+            && actor.world() == self.world
+            && actor.get_bool("bHidden") == Some(false)
+            && actor.get_object("Mesh").get_bool("bVisible") == Some(true))
+        .then_some(id)
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
     pub(crate) fn dev_simulate_crash(&mut self) -> bool {
         if !self.one_life_match || !self.synchronized || !self.local_car.valid() {
             return false;
@@ -559,6 +590,49 @@ impl EntityManager {
         }
         self.enqueue_native_death(self.local_car);
         true
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn dev_observe_motion(&mut self) {
+        self.dev_motion_probe = Some((Instant::now(), 0));
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn dev_cross_finish(&self) -> bool {
+        if self.active_level != "level2-05s" || !self.synchronized || !self.local_car.valid() {
+            return false;
+        }
+        let Some(origin) = self.read_world_origin() else {
+            return false;
+        };
+        let Some(position) = self
+            .local_car
+            .call("K2_GetActorLocation", &[], "ReturnValue")
+            .and_then(|value| value.vec3())
+        else {
+            return false;
+        };
+        let world =
+            std::array::from_fn::<_, 3, _>(|i| f64::from(origin[i]) + f64::from(position[i]));
+        if world
+            .into_iter()
+            .zip([238_858.174, 707.482, 1_157.210])
+            .any(|(actual, expected)| (actual - expected).abs() > 100.0)
+        {
+            return false;
+        }
+        let mesh = self.local_car.get_object("Mesh");
+        let heading = 4.202_319_f32.to_radians();
+        mesh.invoke(
+            "SetAllPhysicsLinearVelocity",
+            &[
+                Arg::vec3(
+                    "NewVel",
+                    [heading.cos() * 8_000.0, heading.sin() * 8_000.0, 0.0],
+                ),
+                Arg::bool("bAddToCurrent", false),
+            ],
+        )
     }
 
     #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
@@ -593,19 +667,12 @@ impl EntityManager {
             self.pending_native_death = car;
         }
     }
-    pub fn enqueue_finish(&mut self) {
-        self.pending_finish = true;
-    }
-
-    pub(crate) fn on_native_load_finish(&mut self, game_mode: Object) {
-        if !game_mode.is_null()
-            && self.pending_load_finish == game_mode
-            && self.native_load_epoch == self.epoch
-            && self.native_load_deadline.is_some()
-        {
-            self.pending_load_finish = Object::default();
+    pub fn enqueue_finish(&mut self, object: Object) {
+        if !object.is_null() && (object == self.local_car || object == self.game_mode) {
+            self.pending_finish = true;
         }
     }
+
     pub fn native_pause_open(&self) -> bool {
         self.managed_match
             && self.synchronized
@@ -808,12 +875,16 @@ impl EntityManager {
         if !same_world {
             self.practice_tainted = false;
         }
-        self.publish_event_policy(false);
+        self.publish_event_policy(self.native_loading_reset_allowed(Instant::now()));
         net.set_native_start_anchor_verified(false);
         net.set_native_finish_hook_supported(false);
     }
 
     fn clear_world_replication(&mut self) {
+        #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+        {
+            self.dev_motion_probe = None;
+        }
         self.spectator.restore(self.local_car);
         self.remote_effects.reset();
         self.emergency_disable_contacts();
@@ -1197,12 +1268,16 @@ impl EntityManager {
         self.last_hook_attempt = Some(now);
         // A class that has yet to load can still require a global search.
         // Spread these misses across frames and defer the map actors offline.
-        let count = if connected { NATIVE_HOOKS.len() } else { 3 };
+        let count = if connected { NATIVE_HOOKS.len() } else { 4 };
         let index = self.next_native_hook % count;
         self.next_native_hook = (index + 1) % count;
         let (class, function) = NATIVE_HOOKS[index];
         let wake_after = matches!(function, NATIVE_PAUSE_INPUT | "ActuallyReturnToMenu");
-        let installed = hook(class, function, wake_after);
+        let installed = if index <= 1 || function == "submitMapFinishTime" {
+            guard_script(class, function)
+        } else {
+            hook(class, function, wake_after)
+        };
         if index == 0 {
             self.finish_hook_ready = installed;
         }
@@ -1246,15 +1321,7 @@ impl EntityManager {
                     ..ApprovedMap::default()
                 },
                 &self.requested_travel,
-                &self
-                    .game_instance
-                    .get_string("currentlLevelID.levelName_16_56B9FAFA4240C9D92AB904AE3B064569")
-                    .unwrap_or_default(),
             )
-            && (!self.pending_load_finish.is_null()
-                || self.game_instance.get_bool("isLoadingLevel") == Some(true)
-                || self.native_handoff_pending()
-                || !self.gameplay_ready)
     }
 
     fn native_handoff_pending(&self) -> bool {
@@ -1521,6 +1588,40 @@ impl EntityManager {
                     Arg::bool("bTeleport", !actor.collision_enabled),
                 ],
             );
+            #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+            if let Some((started, frames)) = &mut self.dev_motion_probe {
+                if now.saturating_duration_since(*started) > Duration::from_secs(35) {
+                    self.dev_motion_probe = None;
+                } else if state.motion.between_moving_snapshots(motion_time)
+                    && actor.object.get_bool("bHidden") == Some(false)
+                    && actor.object.get_object("Mesh").get_bool("bVisible") == Some(true)
+                    && actor
+                        .object
+                        .call("K2_GetActorLocation", &[], "ReturnValue")
+                        .and_then(|value| value.vec3())
+                        .is_some_and(|actual| {
+                            actual
+                                .into_iter()
+                                .zip(local)
+                                .all(|(a, b)| (a - b).abs() < 1.0)
+                        })
+                {
+                    *frames += 1;
+                    if *frames >= 30
+                        && now.saturating_duration_since(*started) >= Duration::from_secs(2)
+                    {
+                        log(&format!(
+                            "Native remote interpolation verified (pid {}, epoch {}, round {}, player {id}, generation {}, matching frames {}).",
+                            std::process::id(),
+                            self.epoch,
+                            state.packet.round_id,
+                            state.packet.spawn_generation,
+                            *frames,
+                        ));
+                        self.dev_motion_probe = None;
+                    }
+                }
+            }
             if enable_after_move {
                 actor.collision_enabled = self.local_collision.enable_local(self.local_car)
                     && set_remote_collision_enabled(actor.object, true);
@@ -2035,6 +2136,7 @@ impl EntityManager {
             ],
         );
         self.authorized_spawn = Some((grant.round_id, grant.spawn_generation));
+        self.native_race_started = Some((grant.map_epoch, grant.round_id));
         self.reported_death = false;
         self.next_stopwatch_sync = None;
         self.discard_local_correction = true;
@@ -2211,6 +2313,27 @@ impl EntityManager {
             .unwrap_or(false)
     }
 
+    fn reached_native_main_menu(&mut self, now: Instant) -> bool {
+        if self.next_main_menu_probe.is_some_and(|next| now < next) {
+            return false;
+        }
+        self.next_main_menu_probe = Some(now + DISCOVERY_INTERVAL);
+        let hud = self
+            .controller
+            .call("GetHUD", &[], "ReturnValue")
+            .and_then(|value| value.object())
+            .unwrap_or_default();
+        if hud.world() != self.world || hud.class_name() != "HUD_MainMenu_C" {
+            return false;
+        }
+        let menu = hud.get_object("activeMenuWidget");
+        menu.class_name() == "mainMenuWidget_C"
+            && menu
+                .call("IsInViewport", &[], "ReturnValue")
+                .and_then(|value| value.boolean())
+                == Some(true)
+    }
+
     // Let Neodash handle its pause widget and input. Clear only the engine's
     // pause on the verified multiplayer world, even while the clock is stale.
     fn resume_managed_world(&self) {
@@ -2293,16 +2416,21 @@ impl EntityManager {
             };
         }
         self.next_managed_travel_attempt = Some(now + Duration::from_secs(3));
-        // Campaign rotation and replay both reuse the gameplay world. Its
-        // old pawn and level ID can look ready until the loader finishes.
-        let same_world_mode = if self.game_mode.class_name() == "GameModeSinglePlayer_C" {
-            if !hook(GAME_MODE_CLASS, NATIVE_LOAD_FINISH, true) {
-                return self.travel_blocker("Waiting for Neodash's level completion hook");
+        let gameplay_mode = self.game_mode.class_name() == "GameModeSinglePlayer_C";
+        let on_track = self.local_car.valid() && self.local_car.world() == self.world;
+        if self.return_to_menu_epoch == Some(self.epoch) && on_track {
+            return self.travel_blocker("Waiting for Neodash to return to its main menu");
+        }
+        if gameplay_mode && on_track {
+            // Use the same native entry route as the campaign picker. Starting
+            // from the old race can retain its pawn and level actors while the
+            // streaming loader is replacing the track.
+            if self.game_mode.invoke("returnToMenu", &[]) {
+                self.return_to_menu_epoch = Some(self.epoch);
             }
-            self.game_mode
-        } else {
-            Object::default()
-        };
+            return self.travel_blocker("Waiting for Neodash to return to its main menu");
+        }
+        self.return_to_menu_epoch = None;
         // The cooked campaign button calls the map loader already placed in
         // its world. Keep that actor alive for the Blueprint's deferred work.
         let placed = find_first("mapSaverAndLoader_C");
@@ -2364,7 +2492,6 @@ impl EntityManager {
         self.requested_travel = target;
         self.native_load_deadline = Some(now + Duration::from_secs(30));
         self.native_load_epoch = self.epoch;
-        self.pending_load_finish = same_world_mode;
         self.replaced_start_line = self.native_start_line();
         self.native_load_timed_out = false;
         self.gameplay_ready = false;
@@ -2382,9 +2509,9 @@ impl EntityManager {
             return self.travel_blocker("Neodash rejected the requested game mode");
         }
         let called = loader.invoke("loadLevelFromIndexOrName", &args);
-        self.publish_event_policy(false);
         if !called {
             self.clear_failed_travel();
+            self.publish_event_policy(false);
             if spawned && loader.valid() {
                 let _ = loader.invoke("K2_DestroyActor", &[]);
             }
@@ -2432,7 +2559,6 @@ impl EntityManager {
     fn clear_failed_travel(&mut self) {
         self.native_load_deadline = None;
         self.native_load_epoch = 0;
-        self.pending_load_finish = Object::default();
         self.replaced_start_line = Object::default();
         self.native_load_timed_out = false;
         self.requested_travel.clear();
@@ -2478,10 +2604,6 @@ impl EntityManager {
             return suppress;
         }
         let class = object.class_name();
-        if native_load_finish(&class, name) {
-            self.on_native_load_finish(object);
-            return false;
-        }
         if self.managed_match && native_deleter_check(&class, name) {
             // Neodash kills the calling car when it crosses the position in its
             // controller reference. A stale or foreign reference must not run.
@@ -2511,11 +2633,8 @@ impl EntityManager {
             self.on_local_restart();
             return false;
         }
-        if name.eq_ignore_ascii_case("playerMapFinish")
-            && class.eq_ignore_ascii_case("GameModeSinglePlayer_C")
-            && self.managed_match
-        {
-            self.pending_finish = true;
+        if self.managed_match && native_finish_event(&class, name) {
+            self.enqueue_finish(object);
             return true;
         }
         if name.eq_ignore_ascii_case("submitMapFinishTime")
@@ -2626,7 +2745,18 @@ impl EntityManager {
                 self.discard_local_correction = true;
             }
         }
-        if std::mem::take(&mut self.pending_finish) {
+        if std::mem::take(&mut self.pending_finish) && may_act && self.pending_spawn.is_none() {
+            #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+            if net.dev_worker() {
+                log(&format!(
+                    "Native finish callback (pid {}, epoch {}, round {}, player {}, generation {}).",
+                    std::process::id(),
+                    net.session_epoch(),
+                    net.round_id(),
+                    net.get_local_player_id(),
+                    net.spawn_generation(),
+                ));
+            }
             net.report_finish();
         }
         // Always drain authoritative queues before any loading/disconnect early
@@ -2648,7 +2778,9 @@ impl EntityManager {
             self.last_travel_blocker = "";
             self.next_managed_travel_attempt = None;
             self.native_load_epoch = 0;
-            self.pending_load_finish = Object::default();
+            self.return_to_menu_epoch = None;
+            self.native_race_started = None;
+            self.next_main_menu_probe = None;
             self.epoch = 0;
             self.status("Disconnected");
             return Ok(());
@@ -2664,6 +2796,21 @@ impl EntityManager {
             self.status("Waiting for player controller");
             return Ok(());
         }
+        // The shipped Blueprint can return to the menu without calling the
+        // hooked event. Only a live race that already applied a spawn can
+        // leave this way. A new round's intentional travel stays attached.
+        if net.managed_match()
+            && net.match_phase() == 5
+            && self.native_race_started == Some((net.session_epoch(), net.round_id()))
+            && self.return_to_menu_epoch.is_none()
+            && self.native_load_deadline.is_none()
+            && !self.local_car.valid()
+            && self.reached_native_main_menu(now)
+        {
+            self.native_race_started = None;
+            self.native_menu_exit_pending = true;
+            return Ok(());
+        }
         let loading_map = net.approved_map();
         let loading_target = format!("{}:{}", loading_map.native_id, loading_map.content_hash);
         if !net.managed_match()
@@ -2674,12 +2821,22 @@ impl EntityManager {
         {
             self.native_load_deadline = None;
             self.native_load_timed_out = false;
-            self.pending_load_finish = Object::default();
         }
         if self
             .native_load_deadline
             .is_some_and(|deadline| now >= deadline)
         {
+            if !self.native_load_timed_out {
+                log(&format!(
+                    "Native map handoff timed out for {} (pid {}, mode {}, warping {:?}, waiting {:?}, car {}).",
+                    loading_map.native_id,
+                    std::process::id(),
+                    self.game_mode.class_name(),
+                    self.game_mode.get_bool("isWarpingtoNewMap"),
+                    self.game_mode.get_bool("waitingForLoadLevelFinish"),
+                    self.local_car.valid(),
+                ));
+            }
             self.native_load_timed_out = true;
             self.synchronized = false;
             self.gameplay_ready = false;
@@ -2784,7 +2941,7 @@ impl EntityManager {
         }
         if net.managed_match()
             && self.native_load_deadline.is_some()
-            && (!self.pending_load_finish.is_null() || self.native_handoff_pending())
+            && self.native_handoff_pending()
         {
             // The loader can clear isLoadingLevel before its native LevelReset
             // finishes the warp and transfers the car to the selected start.

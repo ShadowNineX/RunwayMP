@@ -198,9 +198,15 @@ try {
             ArgumentList = '-ALLOW_MULTIPLE_INSTANCES -windowed -ResX=1280 -ResY=720'
         }
         if ($CampaignRunId) {
+            # Each automation client gets its own Unreal save directory.
+            # The shipping game must not share the operator's progress files.
+            $role = if ($index -eq 1) { 'host' } else { 'guest' }
+            $profilePath = Join-Path $CampaignRunDirectory "profile-$role"
+            [IO.Directory]::CreateDirectory($profilePath) | Out-Null
+            $launchOptions.ArgumentList += " -NoSteam -UserDir=`"$profilePath`""
             $launchOptions.Environment = @{
                 RUNWAYMP_CAMPAIGN_RUN_ID = $CampaignRunId
-                RUNWAYMP_CAMPAIGN_ROLE = if ($index -eq 1) { 'host' } else { 'guest' }
+                RUNWAYMP_CAMPAIGN_ROLE = $role
                 RUNWAYMP_CAMPAIGN_COMMAND = Join-Path $CampaignRunDirectory 'command.json'
             }
         }

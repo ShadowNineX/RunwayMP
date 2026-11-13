@@ -20,7 +20,7 @@ pub use cache_identity::NativeContentIdentity;
 pub use entity_manager::{EntityManager, GameEvent, NetworkPort};
 pub(crate) use entity_manager::{
     SPECTATOR_CAMERA_EVENT_POLICY, managed_restart_input, native_car_death, native_deleter_check,
-    native_load_finish, spectator_camera_input,
+    native_finish_event, spectator_camera_input,
 };
 pub use hud::RemoteHud;
 pub use math::{MotionPhase, interpolate_angle, piston_phase, rotor_phase};

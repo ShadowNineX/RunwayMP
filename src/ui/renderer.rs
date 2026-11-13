@@ -161,6 +161,7 @@ pub struct NativeMenuRenderer {
     menu_was_open: bool,
     panel_hidden_for_pause: bool,
     button_hook_ready: bool,
+    restore_native_input_after_travel: bool,
     diagnostic_stage: Option<&'static str>,
     discovery_snapshot: Option<String>,
 }
@@ -168,6 +169,11 @@ pub struct NativeMenuRenderer {
 impl NativeMenuRenderer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(super) fn main_menu_available(&self) -> bool {
+        self.menu.valid() && self.is_main_menu(self.menu, true)
     }
 
     /// Run once per game tick.  This is deliberately the only method that
@@ -193,6 +199,18 @@ impl NativeMenuRenderer {
                 self.clear_panel(menu);
             }
             self.show_native_menu();
+            if self.restore_native_input_after_travel
+                && self.owner.valid()
+                && self.main_button.valid()
+                && self.is_main_menu(self.menu, false)
+            {
+                let focus = self.main_button.get_object("Button_165");
+                if focus.valid() {
+                    self.set_game_and_ui(focus, true);
+                    let _ = focus.invoke("SetKeyboardFocus", &[]);
+                    self.restore_native_input_after_travel = false;
+                }
+            }
             self.render_retry_after = 0;
             self.render_failures = 0;
             self.menu_was_open = false;
@@ -478,9 +496,15 @@ impl NativeMenuRenderer {
                 "Menu stack shifted by one native row (banner height {height})."
             ));
         }
-        let input = button.get_object("Button_165");
+        self.main_button = button;
+        self.bind_main_button(menu);
+        self.diagnostic("Multiplayer button attached.");
+    }
+
+    fn bind_main_button(&self, menu: &mut NativeMenu) {
+        let input = self.main_button.get_object("Button_165");
         menu.bind_button(
-            button.0,
+            self.main_button.0,
             Action::new(super::ActionKind::OpenMultiplayer),
             true,
         );
@@ -489,8 +513,6 @@ impl NativeMenuRenderer {
             Action::new(super::ActionKind::OpenMultiplayer),
             true,
         );
-        self.main_button = button;
-        self.diagnostic("Multiplayer button attached.");
     }
 
     fn restore_main_layout(&mut self) {
@@ -500,6 +522,16 @@ impl NativeMenuRenderer {
                 &[Arg::vec2("Translation", original)],
             );
         }
+    }
+
+    pub(super) fn recreate_main_button(&mut self) {
+        // A widget retained through world travel can still paint after its
+        // Slate delegates were torn down. Create a fresh one on discovery.
+        self.restore_main_layout();
+        self.remove(self.main_button);
+        self.main_button = Object::default();
+        self.button_hook_ready = false;
+        self.restore_native_input_after_travel = true;
     }
 
     fn diagnostic(&mut self, stage: &'static str) {
@@ -1607,17 +1639,7 @@ impl NativeMenuRenderer {
         // button from the prior page.
         menu.clear_button_bindings();
         if self.main_button.valid() {
-            let input = self.main_button.get_object("Button_165");
-            menu.bind_button(
-                self.main_button.0,
-                Action::new(super::ActionKind::OpenMultiplayer),
-                true,
-            );
-            menu.bind_button(
-                input.0,
-                Action::new(super::ActionKind::OpenMultiplayer),
-                true,
-            );
+            self.bind_main_button(menu);
         }
     }
 }

@@ -46,6 +46,8 @@ try {
     Invoke-Check 'Managed two-client interoperability' cargo (@('run', '-p', 'runwaymp', '--bin', 'managed_smoke') + $cargoOptions + @('--', $managedFixture))
     Invoke-Check 'Catalog publication and local content pipeline' pwsh @('-NoProfile', '-File', 'tests/catalog_pipeline.ps1')
     if ($Native) {
+        Invoke-Check 'Campaign receipt validation' pwsh @('-NoProfile', '-File', 'tests/native_campaign_qualification.ps1')
+        Invoke-Check 'Campaign controller fixture' pwsh @('-NoProfile', '-File', 'tests/run_native_campaign.ps1')
         Invoke-Check 'Native object identity regressions' pwsh @('-NoProfile', '-File', 'tests/bridge_identity.ps1')
         # This builds workspace artifacts and installs only into the existing
         # isolated test fixture. It never deploys to the real game directory.

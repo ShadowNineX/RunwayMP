@@ -99,6 +99,18 @@ function Add-InvalidReceipt {
     })
 }
 
+function Read-ReceiptLines([string]$Path) {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $reader = [IO.StreamReader]::new($stream)
+        try {
+            while ($null -ne ($line = $reader.ReadLine())) { $line }
+        }
+        finally { $reader.Dispose() }
+    }
+    finally { $stream.Dispose() }
+}
+
 $manifest = Read-BoundedJson -Path $CampaignManifestPath
 if (-not (Has-Property $manifest 'campaigns')) {
     throw "Campaign manifest has no campaigns array: $CampaignManifestPath"
@@ -178,7 +190,7 @@ $evidenceLineCount = 0
 
 foreach ($file in $receiptFiles) {
     $lineNumber = 0
-    foreach ($line in [IO.File]::ReadLines($file.FullName)) {
+    foreach ($line in (Read-ReceiptLines $file.FullName)) {
         $lineNumber++
         if ([string]::IsNullOrWhiteSpace($line)) {
             continue

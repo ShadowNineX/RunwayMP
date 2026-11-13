@@ -796,6 +796,21 @@ impl NetworkManager {
         if !self.dev_worker() || !self.start_allowed() || !self.roster.contains(&target) {
             return false;
         }
+        self.send_dev_teleport(target)
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn request_dev_stage_finish(&mut self) -> bool {
+        self.dev_worker()
+            && self.start_allowed()
+            && self.session_map == "level2-05s"
+            && !self.is_one_life_match()
+            && !self.is_deleter_enabled()
+            && self.send_dev_teleport(0)
+    }
+
+    #[cfg(feature = "dev-tools")]
+    fn send_dev_teleport(&mut self, target: u32) -> bool {
         let request = protocol::DevTeleportRequest {
             map_epoch: self.session_epoch,
             round_id: self.round_id,

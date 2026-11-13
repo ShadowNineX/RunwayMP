@@ -7,9 +7,10 @@ Set-StrictMode -Version Latest
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $tool = Join-Path $repoRoot 'tools\run-native-campaign.ps1'
-$catalogPath = Join-Path $repoRoot 'dist\dev\local-campaign-catalog.json'
+$manifestPath = Join-Path $repoRoot 'config\campaign-identities.json'
 $fixtureRoot = Join-Path $PSScriptRoot ".tmp\native-campaign-controller-$([Guid]::NewGuid().ToString('N'))"
 $runRoot = Join-Path $fixtureRoot 'run'
+$catalogPath = Join-Path $fixtureRoot 'catalog.json'
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -17,7 +18,7 @@ function Assert-True {
 }
 
 function New-Spawn {
-    param([object]$Map, [int]$Sequence, [UInt32]$ProcessId, [UInt64]$PlayerId, [UInt64]$Epoch)
+    param([object]$Map, [int]$Sequence, [UInt32]$ProcessId, [UInt64]$PlayerId, [UInt64]$RemoteId, [UInt64]$Epoch)
 
     return [ordered]@{
         schema = 1
@@ -27,6 +28,7 @@ function New-Spawn {
         recorded_utc = '2026-11-13T12:00:00.0000000Z'
         pid = $ProcessId
         player_id = $PlayerId
+        remote_player_id = $RemoteId
         room_id = 'qualification-room'
         worker_instance_id = 'qualification-worker'
         map_id = [string]$Map.id
@@ -61,19 +63,32 @@ function New-Step {
 
 try {
     [IO.Directory]::CreateDirectory($runRoot) | Out-Null
-    $catalog = @(Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json | Where-Object local_campaign -EQ $true)
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $catalog = @($manifest.campaigns | ForEach-Object {
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.native_id))).ToLowerInvariant()
+        [ordered]@{
+            id = $_.native_id
+            revision = $hash
+            sha256 = $hash
+            display_name = $_.display_name
+            local_campaign = $true
+        }
+    })
+    Assert-True ($catalog.Count -eq 73) 'Fixture must use every bundled campaign identity'
+    $catalog | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $catalogPath -Encoding utf8NoBOM
     $maps = @($catalog | Select-Object -First 2)
     Assert-True ($maps.Count -eq 2) 'Fixture could not read two local campaign maps'
 
     foreach ($role in @('host', 'guest')) {
         $processId = if ($role -eq 'host') { 101 } else { 202 }
         $playerId = if ($role -eq 'host') { 1001 } else { 2002 }
+        $remoteId = if ($role -eq 'host') { 2002 } else { 1001 }
         $logLines = [System.Collections.Generic.List[string]]::new()
         for ($index = 0; $index -lt $maps.Count; $index++) {
             $sequence = $index + 1
             $epoch = [UInt64]($index + 10)
             $logLines.Add("Native campaign step: $((New-Step $maps[$index] $sequence $processId $role) | ConvertTo-Json -Compress)")
-            $logLines.Add("Native campaign spawn: $((New-Spawn $maps[$index] $sequence $processId $playerId $epoch) | ConvertTo-Json -Compress)")
+            $logLines.Add("Native campaign spawn: $((New-Spawn $maps[$index] $sequence $processId $playerId $remoteId $epoch) | ConvertTo-Json -Compress)")
         }
         [IO.File]::WriteAllLines((Join-Path $runRoot "$role.log"), $logLines, [Text.UTF8Encoding]::new($false))
     }
@@ -97,11 +112,33 @@ try {
     Assert-True ($qualification.covered_map_count -eq 2) 'Full validator did not preserve two-map smoke evidence'
     Assert-True (@($qualification.missing_map_ids).Count -eq 71) 'Full validator did not identify the remaining 71 maps'
 
+    $badRun = Join-Path $fixtureRoot 'wrong-remote'
+    [IO.Directory]::CreateDirectory($badRun) | Out-Null
+    $guestLog = Join-Path $runRoot 'guest.log'
+    $wrongGuest = (Get-Content -LiteralPath $guestLog -Raw).Replace('"remote_player_id":1001', '"remote_player_id":2002')
+    [IO.File]::WriteAllText((Join-Path $badRun 'guest.log'), $wrongGuest, [Text.UTF8Encoding]::new($false))
+    Copy-Item -LiteralPath (Join-Path $runRoot 'host.log') -Destination (Join-Path $badRun 'host.log')
+    $rejected = $false
+    try {
+        & $tool -RunId 'controller-fixture' -CatalogPath $catalogPath -RunDirectory $badRun -MapId $maps[0].id -PerMapTimeoutSeconds 2 -PollMilliseconds 50
+    }
+    catch {
+        if ($_.Exception.Message -notlike 'Native campaign controller failed*') { throw }
+        $rejected = $true
+    }
+    Assert-True $rejected 'Controller accepted a client reporting its own car as the other racer'
+    $badReport = Get-Content -LiteralPath (Join-Path $badRun 'controller-report.json') -Raw | ConvertFrom-Json
+    Assert-True ($badReport.maps[0].problem -ceq 'each client must observe the other racer') 'Controller reported the wrong failure'
+
     Write-Host 'PASS: native campaign filesystem controller'
 }
 finally {
     if (Test-Path -LiteralPath $fixtureRoot) {
-        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
+        $resolvedFixture = (Resolve-Path -LiteralPath $fixtureRoot).ProviderPath
+        $fixtureParent = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '.tmp')) + [IO.Path]::DirectorySeparatorChar
+        if ($resolvedFixture.StartsWith($fixtureParent, [StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $resolvedFixture -Recurse -Force
+        }
     }
     $temporaryParent = Join-Path $PSScriptRoot '.tmp'
     if ((Test-Path -LiteralPath $temporaryParent) -and @(Get-ChildItem -LiteralPath $temporaryParent -Force).Count -eq 0) {

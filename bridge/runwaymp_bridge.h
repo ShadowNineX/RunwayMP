@@ -77,6 +77,7 @@ bool rm_array_f32_write(std::uint64_t handle, const char* property_path, const f
 bool rm_export_text(std::uint64_t handle, const char* property_path, char* text, std::size_t cap);
 void rm_log(const char* message);
 bool rm_hook(const char* class_path, const char* function_name, bool wake_after);
+bool rm_guard_script(const char* class_path, const char* function_name);
 void rm_unhook_all();
 
 }

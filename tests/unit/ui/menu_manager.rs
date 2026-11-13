@@ -412,15 +412,17 @@ fn expired_session_revokes_content_and_lobby_state() {
 }
 
 #[test]
-fn native_main_menu_queues_multiplayer_exit() {
-    let (mut menu, _) = coordinator();
-    menu.view.open = true;
-    menu.native.update(menu.view.clone());
-    menu.close_for_native_main_menu();
-    assert_eq!(
-        menu.native.take_actions(),
-        vec![Action::new(ActionKind::CloseMultiplayer)]
-    );
+fn native_main_menu_leaves_even_if_the_overlay_has_not_rendered() {
+    let (mut menu, mut network) = coordinator();
+    menu.room_id = "room-1".into();
+    assert!(!menu.native.view().open);
+
+    menu.leave_for_native_main_menu(&mut network);
+
+    assert!(!menu.view.open);
+    assert!(!menu.authenticated);
+    assert!(menu.room_id.is_empty());
+    assert!(!network.is_active());
 }
 
 #[test]

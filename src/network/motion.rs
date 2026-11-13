@@ -148,6 +148,22 @@ impl RemoteMotion {
         }
         self.samples.back().unwrap().pose.clone()
     }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn between_moving_snapshots(&self, now: f64) -> bool {
+        let target = now - Self::DELAY;
+        self.samples
+            .iter()
+            .zip(self.samples.iter().skip(1))
+            .any(|(a, b)| {
+                a.time < target
+                    && target < b.time
+                    && (0..3)
+                        .map(|axis| (b.pose.position[axis] - a.pose.position[axis]).powi(2))
+                        .sum::<f64>()
+                        > 25.0
+            })
+    }
 }
 
 fn interpolate_camera(from: RemoteCamera, to: RemoteCamera, alpha: f64) -> RemoteCamera {

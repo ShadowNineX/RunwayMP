@@ -19,6 +19,25 @@ struct CampaignCommand {
     sequence: u32,
     map_id: String,
     revision: String,
+    #[serde(default)]
+    action: Option<QualificationAction>,
+    #[serde(default)]
+    qualification: Option<QualificationRoom>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum QualificationAction {
+    GuestCrash,
+    HostStageFinish,
+    ObserveMotion,
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum QualificationRoom {
+    OneLife,
+    Retry,
 }
 
 pub(super) struct CampaignDriver {
@@ -28,6 +47,7 @@ pub(super) struct CampaignDriver {
     next_read: Instant,
     status: &'static str,
     last_spawn: Option<(String, u32, u32)>,
+    staged_finish: Option<(u32, u32, u32)>,
     events: std::sync::mpsc::Receiver<CampaignCommand>,
     receipts: std::sync::mpsc::SyncSender<String>,
     _stop: std::sync::mpsc::Sender<()>,
@@ -110,13 +130,19 @@ impl CampaignDriver {
             next_read: Instant::now(),
             status: "",
             last_spawn: None,
+            staged_finish: None,
             events,
             receipts,
             _stop: stop,
         })
     }
 
-    pub(super) fn update(&mut self, menu: &mut MenuManager, net: &mut NetworkManager) {
+    pub(super) fn update(
+        &mut self,
+        menu: &mut MenuManager,
+        net: &mut NetworkManager,
+        entities: &mut EntityManager,
+    ) {
         let now = Instant::now();
         if now < self.next_read {
             return;
@@ -129,16 +155,77 @@ impl CampaignDriver {
         let Some(command) = &self.current else {
             return;
         };
-        if self.status == "error" {
+        if matches!(self.status, "error" | "stopped") {
             return;
         }
+        if let Some(action) = command.action {
+            let same_race = self
+                .last_spawn
+                .as_ref()
+                .is_some_and(|(worker, epoch, round)| {
+                    menu.dev_assignment()
+                        .is_some_and(|(_, current)| current == worker)
+                        && net.get_session_epoch() == *epoch
+                        && net.round_id() == *round
+                });
+            if !same_race || !net.dev_worker() {
+                return;
+            }
+            let applies = match action {
+                QualificationAction::GuestCrash => !self.host,
+                QualificationAction::HostStageFinish => self.host,
+                QualificationAction::ObserveMotion => true,
+            };
+            if applies
+                && (!net.start_allowed()
+                    || !entities.dev_spawn_applied(net.round_id(), net.spawn_generation()))
+            {
+                return;
+            }
+            let race = (
+                net.get_session_epoch(),
+                net.round_id(),
+                net.spawn_generation(),
+            );
+            let success = !applies
+                || match action {
+                    QualificationAction::GuestCrash => entities.dev_simulate_crash(),
+                    QualificationAction::HostStageFinish => {
+                        let sent = net.request_dev_stage_finish();
+                        self.staged_finish = sent.then_some(race);
+                        sent
+                    }
+                    QualificationAction::ObserveMotion => {
+                        entities.dev_observe_motion();
+                        true
+                    }
+                };
+            self.status = if success { "stopped" } else { "error" };
+            crate::unreal::log(&format!(
+                "Native qualification action {} (pid {}, sequence {}, applied {}).",
+                self.status,
+                std::process::id(),
+                command.sequence,
+                applies
+            ));
+            return;
+        }
+        self.staged_finish = None;
         let room = if command.map_id.is_empty() {
             String::new()
         } else {
             format!("Q-{}-{}", command.run_id, command.sequence)
         };
-        let result =
-            menu.dev_campaign_step(net, self.host, &room, &command.map_id, &command.revision);
+        let result = menu.dev_campaign_step(
+            net,
+            self.host,
+            &room,
+            &command.map_id,
+            &command.revision,
+            command
+                .qualification
+                .map(|mode| matches!(mode, QualificationRoom::OneLife)),
+        );
         let (state, error) = match result {
             Ok(true) if command.map_id.is_empty() => ("stopped", None),
             Ok(true) => ("ready", None),
@@ -162,6 +249,29 @@ impl CampaignDriver {
         self.receipts.try_send(line).is_ok()
     }
 
+    pub(super) fn drive_staged_finish(&mut self, net: &NetworkManager, entities: &EntityManager) {
+        let Some((epoch, round, spawn)) = self.staged_finish else {
+            return;
+        };
+        if !net.dev_worker() || net.get_session_epoch() != epoch || net.round_id() != round {
+            self.staged_finish = None;
+            return;
+        }
+        let Some(expected) = spawn.checked_add(1) else {
+            self.staged_finish = None;
+            return;
+        };
+        if net.spawn_generation() != expected || !entities.dev_spawn_applied(round, expected) {
+            return;
+        }
+        self.staged_finish = None;
+        let applied = entities.dev_cross_finish();
+        crate::unreal::log(&format!(
+            "Native finish approach (pid {}, epoch {epoch}, round {round}, generation {expected}, velocity applied {applied}).",
+            std::process::id(),
+        ));
+    }
+
     pub(super) fn record_spawn(
         &mut self,
         net: &NetworkManager,
@@ -171,12 +281,12 @@ impl CampaignDriver {
         let (Some((room, worker)), Some(command)) = (assignment, self.current.as_ref()) else {
             return;
         };
-        let phase = match net.match_phase() {
-            3 => "staging",
-            4 => "countdown",
-            5 => "racing",
-            _ => return,
-        };
+        if !net.start_allowed() {
+            return;
+        }
+        if command.action.is_some() {
+            return;
+        }
         let map = net.approved_map();
         let epoch = net.get_session_epoch();
         let round = net.round_id();
@@ -193,6 +303,9 @@ impl CampaignDriver {
         {
             return;
         }
+        let Some(remote_id) = entities.dev_campaign_remote_car(epoch, round) else {
+            return;
+        };
         use windows_sys::Win32::{
             Foundation::SYSTEMTIME, System::SystemInformation::GetSystemTime,
         };
@@ -206,9 +319,10 @@ impl CampaignDriver {
         let payload = serde_json::json!({
             "schema": 1, "kind": "native_campaign_spawn", "run_id": self.run_id, "sequence":command.sequence,
             "recorded_utc": utc, "pid": std::process::id(), "player_id": net.get_local_player_id(),
+            "remote_player_id": remote_id,
             "room_id": room, "worker_instance_id": worker, "map_id": map.id,
             "revision": map.revision, "content_hash": map.content_hash, "native_id": map.native_id,
-            "map_epoch": epoch, "round_id": round, "spawn_generation": 1, "server_phase": phase,
+            "map_epoch": epoch, "round_id": round, "spawn_generation": 1, "server_phase": "racing",
             "content_verified": true, "start_anchor_verified": true,
             "finish_hook_supported": true, "gameplay_ready": true, "authorized_spawn_applied": true,
         });
@@ -223,8 +337,11 @@ impl CampaignCommand {
         self.schema == 1
             && self.run_id == run_id
             && self.sequence > sequence
-            && ((self.map_id.is_empty() && self.revision.is_empty())
-                || (crate::game::campaign::entry(&self.map_id).is_some()
+            && ((self.map_id.is_empty()
+                && self.revision.is_empty()
+                && self.qualification.is_none())
+                || (self.action.is_none()
+                    && crate::game::campaign::entry(&self.map_id).is_some()
                     && crate::services::content::ContentCache::valid_sha256(&self.revision)))
     }
 }

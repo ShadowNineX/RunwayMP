@@ -217,25 +217,6 @@ fn same_world_travel_cannot_reuse_the_previous_start_actor() {
 }
 
 #[test]
-fn same_world_load_waits_for_its_own_native_completion() {
-    let mode = Object(7);
-    let mut manager = EntityManager {
-        epoch: 2,
-        native_load_epoch: 1,
-        pending_load_finish: mode,
-        native_load_deadline: Some(Instant::now() + Duration::from_secs(1)),
-        ..EntityManager::default()
-    };
-    manager.on_native_load_finish(mode);
-    assert_eq!(manager.pending_load_finish, mode);
-    manager.native_load_epoch = 2;
-    manager.on_native_load_finish(Object(8));
-    assert_eq!(manager.pending_load_finish, mode);
-    manager.on_native_load_finish(mode);
-    assert!(manager.pending_load_finish.is_null());
-}
-
-#[test]
 fn a_transient_pawn_loss_keeps_an_authorized_respawn_in_the_race() {
     assert!(retain_readiness_during_respawn(5, true, false));
     assert!(retain_readiness_during_respawn(5, false, true));
@@ -246,7 +227,7 @@ fn a_transient_pawn_loss_keeps_an_authorized_respawn_in_the_race() {
 }
 
 #[test]
-fn loading_reset_binds_session_content_and_live_native_level() {
+fn loading_reset_binds_session_content_and_requested_native_level() {
     let mut map = ApprovedMap {
         id: "catalog-track".into(),
         native_id: "native-track".into(),
@@ -257,33 +238,28 @@ fn loading_reset_binds_session_content_and_live_native_level() {
     assert!(native_load_binding_matches(
         "catalog-track",
         &map,
-        "native-track:hash-a",
-        "native-track"
+        "native-track:hash-a"
     ));
     assert!(!native_load_binding_matches(
         "other-track",
         &map,
-        "native-track:hash-a",
-        "native-track"
+        "native-track:hash-a"
     ));
     assert!(!native_load_binding_matches(
         "catalog-track",
         &map,
-        "native-track:hash-b",
-        "native-track"
+        "native-track:hash-b"
     ));
     assert!(!native_load_binding_matches(
         "catalog-track",
         &map,
-        "native-track:hash-a",
-        "old-native-track"
+        "old-native-track:hash-a"
     ));
     map.content_verified = false;
     assert!(!native_load_binding_matches(
         "catalog-track",
         &map,
-        "native-track:hash-a",
-        "native-track"
+        "native-track:hash-a"
     ));
 }
 
