@@ -554,8 +554,22 @@ impl Object {
         }
         Some(values[..len].to_vec())
     }
+    pub fn array_f32_read_bounded(self, path: &str, capacity: usize) -> Option<Vec<f32>> {
+        if capacity > 512 {
+            return None;
+        }
+        let path = CString::new(path).ok()?;
+        let mut values = vec![0.0; capacity];
+        let mut len = capacity;
+        if !unsafe { ffi::rm_array_f32_read(self.0, path.as_ptr(), values.as_mut_ptr(), &mut len) }
+        {
+            return None;
+        }
+        values.truncate(len);
+        Some(values)
+    }
     pub fn array_f32_write(self, path: &str, values: &[f32]) -> bool {
-        if values.len() > 32 {
+        if values.len() > 512 {
             return false;
         }
         let Ok(path) = CString::new(path) else {
@@ -592,6 +606,12 @@ pub fn find(name: &str) -> Object {
         .map(|s| Object(unsafe { ffi::rm_find(s.as_ptr()) }))
         .unwrap_or_default()
 }
+pub fn load_asset(path: &str) -> Object {
+    CString::new(path)
+        .ok()
+        .map(|s| Object(unsafe { ffi::rm_load_asset(s.as_ptr()) }))
+        .unwrap_or_default()
+}
 pub fn new_object(class: Object, outer: Object) -> Object {
     Object(unsafe { ffi::rm_new_object(class.0, outer.0) })
 }
@@ -603,11 +623,11 @@ pub fn log(message: &str) {
         unsafe { ffi::rm_log(s.as_ptr()) }
     }
 }
-pub fn hook(class: &str, function: &str) -> bool {
+pub fn hook(class: &str, function: &str, wake_after: bool) -> bool {
     let (Ok(class), Ok(function)) = (CString::new(class), CString::new(function)) else {
         return false;
     };
-    unsafe { ffi::rm_hook(class.as_ptr(), function.as_ptr()) }
+    unsafe { ffi::rm_hook(class.as_ptr(), function.as_ptr(), wake_after) }
 }
 pub fn unhook_all() {
     unsafe { ffi::rm_unhook_all() }
@@ -630,6 +650,7 @@ mod ffi {
     unsafe extern "C" {
         pub fn rm_find_first(name: *const c_char) -> u64;
         pub fn rm_find(name: *const c_char) -> u64;
+        pub fn rm_load_asset(path: *const c_char) -> u64;
         pub fn rm_valid(handle: u64) -> bool;
         pub fn rm_release(handle: u64);
         pub fn rm_read(
@@ -701,7 +722,7 @@ mod ffi {
             text: *mut c_char,
             cap: usize,
         ) -> bool;
-        pub fn rm_hook(class: *const c_char, function: *const c_char) -> bool;
+        pub fn rm_hook(class: *const c_char, function: *const c_char, wake_after: bool) -> bool;
         pub fn rm_unhook_all();
     }
 }
@@ -714,6 +735,9 @@ mod ffi {
         0
     }
     pub unsafe fn rm_find(_: *const c_char) -> u64 {
+        0
+    }
+    pub unsafe fn rm_load_asset(_: *const c_char) -> u64 {
         0
     }
     pub unsafe fn rm_valid(_: u64) -> bool {
@@ -807,7 +831,7 @@ mod ffi {
     pub unsafe fn rm_export_text(_: u64, _: *const c_char, _: *mut c_char, _: usize) -> bool {
         false
     }
-    pub unsafe fn rm_hook(_: *const c_char, _: *const c_char) -> bool {
+    pub unsafe fn rm_hook(_: *const c_char, _: *const c_char, _: bool) -> bool {
         false
     }
     pub unsafe fn rm_unhook_all() {}

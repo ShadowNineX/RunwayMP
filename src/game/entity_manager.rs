@@ -1,20 +1,179 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::protocol::{CarBumpPacket, PlayerPacket, SpawnGrantPacket, VehicleAnimation};
-use crate::unreal::{Arg, Object, Value, find, find_first, hook, log, set_event_policy, spawn};
+use crate::protocol::{
+    CameraPose, CarBumpPacket, PlayerPacket, SpawnGrantPacket, VehicleAnimation,
+};
+use crate::unreal::{
+    Arg, Object, Value, find, find_first, hook, load_asset, log, set_event_policy, spawn,
+};
 
 use super::{
-    Anchor, Animation, ApprovedMap, GameStatus, LocalCollisionSettings, Pose, RemoteHud,
-    RemotePacket, RuleSet, SpawnGrant, Vec3, apply_animation, apply_appearance, apply_bump,
-    can_bump, capture_animation, capture_appearance, capture_wheels, configure_remote_collision,
-    set_remote_collision_enabled, wheel_velocities,
+    Anchor, Animation, ApprovedMap, GameStatus, LocalCollisionSettings, Pose, RemoteEffects,
+    RemoteHud, RemotePacket, RuleSet, SpawnGrant, SpectatorController, SpectatorTarget,
+    SpectatorUpdate, Vec3, apply_animation, apply_appearance, apply_bump, can_bump,
+    capture_animation, capture_appearance, capture_player_camera, capture_wheels,
+    configure_remote_collision, set_remote_collision_enabled, wheel_velocities,
 };
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(500);
 const REMOTE_TIMEOUT: Duration = Duration::from_millis(2500);
 const SEND_INTERVAL: Duration = Duration::from_millis(33);
+const NATIVE_RESPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+const STOPWATCH_SYNC_INTERVAL: Duration = Duration::from_millis(250);
 const GHOST_LIFETIME: f32 = 4.0;
+const GHOST_ASSET: &str = "/Game/ghosts/ghostCar.ghostCar";
+const GHOST_CLASS: &str = "/Game/ghosts/ghostCar.ghostCar_C";
+const LOADING_SELECTED_MAP: &str = "Loading server-selected level";
+const NATIVE_PAUSE_INPUT: &str = "InpActEvt_pause_K2Node_InputActionEvent_1";
+const NATIVE_CAMERA_INPUT: &str = "InpActEvt_toggleSpectatorFreeLook_K2Node_InputActionEvent_0";
+const DELETER_DIFFICULTY: &str =
+    "currentlLevelID.levelDestructionDifficulty_24_8EA1D3244DAE094ECBAE30B95D1A1896";
+const NATIVE_DELETER_CHECK: &str = "handleDeleter";
+const NATIVE_LOAD_FINISH: &str = "loadLevelFinish";
+const GAME_MODE_CLASS: &str = "/Game/game/GameModeSinglePlayer.GameModeSinglePlayer_C";
+pub(crate) const SPECTATOR_CAMERA_EVENT_POLICY: u32 = 16;
+const NATIVE_HOOKS: [(&str, &str); 14] = [
+    (
+        "/Game/game/GameModeSinglePlayer.GameModeSinglePlayer_C",
+        "playerMapFinish",
+    ),
+    (
+        "/Game/game/GameModeSinglePlayer.GameModeSinglePlayer_C",
+        "LevelReset",
+    ),
+    (
+        "/Game/game/leaderboards/leaderboardManager.leaderboardManager_C",
+        "submitMapFinishTime",
+    ),
+    (
+        "/Game/GUI/pause/pauseMenuWidget.pauseMenuWidget_C",
+        "ActuallyReturnToMenu",
+    ),
+    (
+        "/Game/mainMenu/PC_MainMenu.PC_MainMenu_C",
+        NATIVE_PAUSE_INPUT,
+    ),
+    (
+        "/Game/mainMenu/PC_MainMenu.PC_MainMenu_C",
+        "InpActEvt_restartLevel_K2Node_InputActionEvent_4",
+    ),
+    (
+        "/Game/mainMenu/PC_MainMenu.PC_MainMenu_C",
+        NATIVE_CAMERA_INPUT,
+    ),
+    (
+        "/Game/vehicles/newCar/newCar.newCar_C",
+        "InpActEvt_restartLevel_K2Node_InputActionEvent_7",
+    ),
+    ("/Game/vehicles/newCar/newCar.newCar_C", "Death"),
+    (
+        "/Game/vehicles/newCar/newCar.newCar_C",
+        NATIVE_DELETER_CHECK,
+    ),
+    (
+        "/Game/editor/placeables/piston/piston.piston_C",
+        "calculateNewAlpha",
+    ),
+    (
+        "/Game/editor/placeables/rotor/rotor.rotor_C",
+        "calculateNewAlpha",
+    ),
+    (
+        "/Game/editor/placeables/traps/beamTrap.beamTrap_C",
+        "updateLocation",
+    ),
+    (
+        "/Game/editor/placeables/decor/spinDecor.spinDecor_C",
+        "ReceiveTick",
+    ),
+];
+
+fn needs_native_car_reset(dev_teleport: bool, already_spawned: bool, dead: bool) -> bool {
+    !dev_teleport && (already_spawned || dead)
+}
+
+fn manual_retry_requested(one_life: bool, restart_input: bool) -> bool {
+    !one_life && restart_input
+}
+
+fn offset_deleter_curve(
+    times: &mut [f32],
+    positions: &mut [f32],
+    spawn_ms: u32,
+    difficulty: f32,
+) -> bool {
+    let Some(end) = times.last().copied() else {
+        return false;
+    };
+    let spawn_seconds = spawn_ms as f32 / 1000.0;
+    let offset = spawn_seconds * difficulty;
+    if times.len() != positions.len()
+        || !offset.is_finite()
+        || !end.is_finite()
+        || end <= 0.0
+        || difficulty <= 0.0
+        || !((end + offset).is_finite())
+    {
+        return false;
+    }
+    // The Blueprint interpolates the position curve and subtracts a chase
+    // distance of 30,000 * (1 - stopwatch / last_key). Moving the time keys
+    // also moves last_key, so compensate for that linear term at each key.
+    let position_at = |time: f32, position: f32| {
+        let life_seconds = time / difficulty;
+        let old_fraction = life_seconds / end;
+        let shifted_fraction = (life_seconds + spawn_seconds) / (end + offset);
+        position - 30_000.0 * (shifted_fraction - old_fraction)
+    };
+    if times
+        .iter()
+        .zip(positions.iter())
+        .any(|(&time, &position)| {
+            !(time + offset).is_finite() || !position_at(time, position).is_finite()
+        })
+    {
+        return false;
+    }
+    for (time, position) in times.iter_mut().zip(positions.iter_mut()) {
+        *position = position_at(*time, *position);
+        *time += offset;
+    }
+    true
+}
+
+pub(crate) fn managed_restart_input(class: &str, name: &str) -> bool {
+    (class.eq_ignore_ascii_case("PC_MainMenu_C")
+        && name.eq_ignore_ascii_case("InpActEvt_restartLevel_K2Node_InputActionEvent_4"))
+        || (class.eq_ignore_ascii_case("newCar_C")
+            && name.eq_ignore_ascii_case("InpActEvt_restartLevel_K2Node_InputActionEvent_7"))
+}
+
+pub(crate) fn native_car_death(class: &str, name: &str) -> bool {
+    class.eq_ignore_ascii_case("newCar_C") && name.eq_ignore_ascii_case("Death")
+}
+
+pub(crate) fn native_deleter_check(class: &str, name: &str) -> bool {
+    class.eq_ignore_ascii_case("newCar_C") && name.eq_ignore_ascii_case(NATIVE_DELETER_CHECK)
+}
+
+pub(crate) fn native_load_finish(class: &str, name: &str) -> bool {
+    class.eq_ignore_ascii_case("GameModeSinglePlayer_C")
+        && name.eq_ignore_ascii_case(NATIVE_LOAD_FINISH)
+}
+
+fn personal_deleter_owner(local_car: Object, car: Object, owner: Object) -> bool {
+    !local_car.is_null() && car == local_car && owner == local_car
+}
+
+pub(crate) fn spectator_camera_input(class: &str, name: &str) -> bool {
+    class.eq_ignore_ascii_case("PC_MainMenu_C") && name.eq_ignore_ascii_case(NATIVE_CAMERA_INPUT)
+}
+
+fn managed_travel_phase(phase: u8) -> bool {
+    // Loading, staging, countdown, and racing (including a late reconnect).
+    matches!(phase, 2..=5)
+}
 
 fn grant_is_current(
     grant: SpawnGrant,
@@ -37,11 +196,48 @@ fn input_action(held: bool, may_drive: bool) -> Option<&'static str> {
     }
 }
 
+fn keep_native_world_running(managed: bool, phase: u8, selected_world_ready: bool) -> bool {
+    managed && matches!(phase, 2..=6) && selected_world_ready
+}
+
+fn native_handoff_pending(warping: Option<bool>, waiting_for_level: Option<bool>) -> bool {
+    warping == Some(true) || waiting_for_level == Some(true)
+}
+
+fn native_start_replaced(old: Object, current: Object) -> bool {
+    !current.is_null() && current != old
+}
+
 /// A managed round must never become native-ready until the pawn that will
 /// receive its server grant belongs to the current world.  A valid weak
 /// handle can still refer to the previous world during travel.
 fn local_car_ready_for_gameplay(car_valid: bool, same_world: bool) -> bool {
     car_valid && same_world
+}
+
+fn visual_delta_since(last: &mut Option<Instant>, now: Instant) -> f32 {
+    last.replace(now).map_or(0.016, |last| {
+        now.duration_since(last).as_secs_f32().clamp(0.0, 0.1)
+    })
+}
+
+fn retain_readiness_during_respawn(phase: u8, current_spawn: bool, applying_spawn: bool) -> bool {
+    applying_spawn || (phase == 5 && current_spawn)
+}
+
+fn is_managed_car(class: &str) -> bool {
+    class.eq_ignore_ascii_case("newCar_C")
+}
+
+fn campaign_anchor_matches(marker: Vec3, expected_marker: Vec3, anchor: &Anchor) -> bool {
+    // The CSV records the start actor, not the car's spawn. Require the live
+    // actor to match that marker, and let Neodash calculate the actual pose.
+    marker.finite()
+        && expected_marker.finite()
+        && anchor.position.finite()
+        && anchor.rotation.finite()
+        && marker.distance(expected_marker) <= 50.0
+        && anchor.position.distance(marker) <= 3_000.0
 }
 
 fn native_load_binding_matches(
@@ -65,6 +261,7 @@ pub trait NetworkPort {
     fn connected(&self) -> bool;
     fn has_session(&self) -> bool;
     fn managed_match(&self) -> bool;
+    fn match_phase(&self) -> u8;
     fn host(&self) -> bool;
     fn session_epoch(&self) -> u32;
     fn session_map(&self) -> &str;
@@ -88,13 +285,14 @@ pub trait NetworkPort {
         pose: Pose,
         progress: f32,
         animation: VehicleAnimation,
+        camera: Option<CameraPose>,
     );
     fn select_map(&mut self, id: String);
     fn set_native_start_anchor_verified(&mut self, verified: bool);
     fn set_native_finish_hook_supported(&mut self, supported: bool);
     fn report_native_ready(&mut self) -> bool;
     fn request_retry(&mut self);
-    fn report_death(&mut self);
+    fn report_death(&mut self) -> bool;
     fn report_finish(&mut self);
 }
 
@@ -104,6 +302,19 @@ struct RemoteActor {
     collision_enabled: bool,
     collision_configured: bool,
     next_collision_attempt: Instant,
+    reported_spawn_failure: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingSpawn {
+    grant: SpawnGrant,
+    deadline: Instant,
+    reset_started: bool,
+    blocker: &'static str,
+    dev_teleport: bool,
+    spawn_slot: u8,
+    race_elapsed_ms: u32,
+    deleter_rebased: bool,
 }
 
 #[derive(Debug)]
@@ -160,23 +371,32 @@ pub struct EntityManager {
     native_start_anchor_verified: bool,
     native_load_deadline: Option<Instant>,
     native_load_epoch: u32,
+    pending_load_finish: Object,
+    replaced_start_line: Object,
     native_load_timed_out: bool,
     next_managed_travel_attempt: Option<Instant>,
     requested_travel: String,
-    pending_spawn: Option<SpawnGrant>,
+    last_travel_blocker: &'static str,
+    pending_spawn: Option<PendingSpawn>,
     authorized_spawn: Option<(u32, u32)>,
-    reset_spawn: Option<(u32, u32)>,
     allow_managed_reset: bool,
     finish_hook_ready: bool,
-    race_menu_requested: bool,
-    pending_retry_or_death: bool,
+    pending_restart_input: bool,
+    pending_spectator_camera_input: bool,
+    may_switch_spectator_camera: bool,
+    pending_native_death: Object,
+    retry_requested: Option<Instant>,
+    reported_death: bool,
+    spectator: SpectatorController,
+    remote_effects: RemoteEffects,
     pending_finish: bool,
     managed_match: bool,
-    start_allowed: bool,
+    managed_race: bool,
     one_life_match: bool,
     practice_tainted: bool,
     timer_original: Option<(f32, f32)>,
     timer_instance: Object,
+    managed_deleter_enabled: bool,
     deleter_original: Option<bool>,
     deleter_controller: Object,
     deleter_enable_pending: bool,
@@ -202,11 +422,14 @@ pub struct EntityManager {
     approved_content_hash: String,
     approved_content_verified: bool,
     last_hook_attempt: Option<Instant>,
+    next_native_hook: usize,
     next_anchor_check: Option<Instant>,
     next_ghost_resolve: Option<Instant>,
+    ghost_load_attempted: bool,
     next_ghost_manager_resolve: Option<Instant>,
     next_deleter_resolve: Option<Instant>,
     next_stopwatch_resolve: Option<Instant>,
+    next_stopwatch_sync: Option<Instant>,
     in_update: bool,
 }
 
@@ -239,23 +462,32 @@ impl Default for EntityManager {
             native_start_anchor_verified: false,
             native_load_deadline: None,
             native_load_epoch: 0,
+            pending_load_finish: Object::default(),
+            replaced_start_line: Object::default(),
             native_load_timed_out: false,
             next_managed_travel_attempt: None,
             requested_travel: String::new(),
+            last_travel_blocker: "",
             pending_spawn: None,
             authorized_spawn: None,
-            reset_spawn: None,
-            race_menu_requested: false,
             allow_managed_reset: false,
             finish_hook_ready: false,
-            pending_retry_or_death: false,
+            pending_restart_input: false,
+            pending_spectator_camera_input: false,
+            may_switch_spectator_camera: false,
+            pending_native_death: Object::default(),
+            retry_requested: None,
+            reported_death: false,
+            spectator: SpectatorController::default(),
+            remote_effects: RemoteEffects::default(),
             pending_finish: false,
             managed_match: false,
-            start_allowed: false,
+            managed_race: false,
             one_life_match: false,
             practice_tainted: false,
             timer_original: None,
             timer_instance: Object::default(),
+            managed_deleter_enabled: false,
             deleter_original: None,
             deleter_controller: Object::default(),
             deleter_enable_pending: false,
@@ -281,11 +513,14 @@ impl Default for EntityManager {
             approved_content_hash: String::new(),
             approved_content_verified: false,
             last_hook_attempt: None,
+            next_native_hook: 0,
             next_anchor_check: None,
             next_ghost_resolve: None,
+            ghost_load_attempted: false,
             next_ghost_manager_resolve: None,
             next_deleter_resolve: None,
             next_stopwatch_resolve: None,
+            next_stopwatch_sync: None,
             in_update: false,
         }
     }
@@ -298,17 +533,83 @@ impl EntityManager {
     pub fn game_status(&self) -> &GameStatus {
         &self.status
     }
-    pub fn take_race_menu_toggle(&mut self) -> bool {
-        std::mem::take(&mut self.race_menu_requested)
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn dev_spawn_applied(&self, round: u32, generation: u32) -> bool {
+        self.status.gameplay_ready && self.authorized_spawn == Some((round, generation))
     }
-    pub fn enqueue_retry_or_death(&mut self) {
-        self.pending_retry_or_death = true;
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn dev_campaign_spawn_applied(&self, epoch: u32, round: u32) -> bool {
+        self.epoch == epoch
+            && self.native_start_anchor_verified
+            && self.finish_hook_ready
+            && self.dev_spawn_applied(round, 1)
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn dev_simulate_crash(&mut self) -> bool {
+        if !self.one_life_match || !self.synchronized || !self.local_car.valid() {
+            return false;
+        }
+        // Use Neodash's trap death so the test exercises the same hook,
+        // effects, server action and spectator transition as a real crash.
+        if !self.local_car.invoke("Death", &[Arg::int("death_type", 1)]) {
+            return false;
+        }
+        self.enqueue_native_death(self.local_car);
+        true
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn dev_remote_players(&self) -> Vec<(u32, u32, u64, bool)> {
+        let mut players = self
+            .remotes
+            .iter()
+            .map(|(&id, state)| {
+                let rendered = self
+                    .actors
+                    .get(&id)
+                    .is_some_and(|actor| actor.object.valid());
+                (
+                    id,
+                    state.packet.spawn_generation,
+                    state.last_received.elapsed().as_millis() as u64,
+                    rendered,
+                )
+            })
+            .collect::<Vec<_>>();
+        players.sort_unstable_by_key(|player| player.0);
+        players
+    }
+    pub fn enqueue_restart_input(&mut self) {
+        self.pending_restart_input = true;
+    }
+    pub fn enqueue_spectator_camera_input(&mut self) {
+        self.pending_spectator_camera_input = true;
+    }
+    pub fn enqueue_native_death(&mut self, car: Object) {
+        if car == self.local_car {
+            self.pending_native_death = car;
+        }
     }
     pub fn enqueue_finish(&mut self) {
         self.pending_finish = true;
     }
-    pub fn enqueue_race_menu_toggle(&mut self) {
-        self.race_menu_requested = true;
+
+    pub(crate) fn on_native_load_finish(&mut self, game_mode: Object) {
+        if !game_mode.is_null()
+            && self.pending_load_finish == game_mode
+            && self.native_load_epoch == self.epoch
+            && self.native_load_deadline.is_some()
+        {
+            self.pending_load_finish = Object::default();
+        }
+    }
+    pub fn native_pause_open(&self) -> bool {
+        self.managed_match
+            && self.synchronized
+            && self.controller.get_bool("isInPauseMenu") == Some(true)
     }
 
     /// Disables every remote actor independently.  An invalid weak handle never
@@ -402,6 +703,7 @@ impl EntityManager {
 
     /// Must be called from the game thread before the Rust client is dropped.
     pub fn shutdown(&mut self) {
+        self.spectator.restore(self.local_car);
         self.emergency_disable_contacts();
         self.emergency_restore_collision();
         self.restore_server_rules();
@@ -418,6 +720,7 @@ impl EntityManager {
     /// Idempotent game-thread fault unwind. Keep the taint policy alive so a
     /// modified run cannot publish a native leaderboard result after a fault.
     pub fn fault_cleanup(&mut self) {
+        self.spectator.restore(self.local_car);
         self.emergency_disable_contacts();
         self.emergency_restore_collision();
         self.restore_server_rules();
@@ -429,10 +732,10 @@ impl EntityManager {
         self.remotes.clear();
         self.hud.clear();
         self.managed_match = false;
+        self.managed_race = false;
         self.synchronized = false;
         self.gameplay_ready = false;
         self.managed_input_held = false;
-        self.start_allowed = false;
         self.session_active = false;
         self.allow_managed_reset = false;
         self.native_start_anchor_verified = false;
@@ -441,10 +744,13 @@ impl EntityManager {
         self.requested_travel.clear();
         self.pending_spawn = None;
         self.authorized_spawn = None;
-        self.reset_spawn = None;
-        self.pending_retry_or_death = false;
+        self.pending_restart_input = false;
+        self.pending_spectator_camera_input = false;
+        self.may_switch_spectator_camera = false;
+        self.pending_native_death = Object::default();
+        self.retry_requested = None;
+        self.reported_death = false;
         self.pending_finish = false;
-        self.race_menu_requested = false;
         self.shared_level_seconds = -1.0;
         self.shared_level_sample = None;
         set_event_policy(if self.practice_tainted { 2 } else { 0 });
@@ -508,6 +814,8 @@ impl EntityManager {
     }
 
     fn clear_world_replication(&mut self) {
+        self.spectator.restore(self.local_car);
+        self.remote_effects.reset();
         self.emergency_disable_contacts();
         for (_, actor) in self.actors.drain() {
             if actor.object.valid() {
@@ -522,12 +830,13 @@ impl EntityManager {
         self.native_start_anchor_verified = false;
         self.next_anchor_check = None;
         self.next_ghost_resolve = None;
+        self.ghost_load_attempted = false;
         self.next_ghost_manager_resolve = None;
         self.next_deleter_resolve = None;
         self.next_stopwatch_resolve = None;
+        self.next_stopwatch_sync = None;
         self.pending_spawn = None;
         self.authorized_spawn = None;
-        self.reset_spawn = None;
         self.ghost_class = Object::default();
         self.ghost_manager = Object::default();
         self.last_appearance_capture = None;
@@ -537,9 +846,13 @@ impl EntityManager {
         self.shared_level_seconds = -1.0;
         self.shared_level_sample = None;
         self.allow_managed_reset = false;
-        self.pending_retry_or_death = false;
+        self.pending_restart_input = false;
+        self.pending_spectator_camera_input = false;
+        self.may_switch_spectator_camera = false;
+        self.pending_native_death = Object::default();
+        self.retry_requested = None;
+        self.reported_death = false;
         self.pending_finish = false;
-        self.race_menu_requested = false;
         self.discard_local_correction = true;
         self.local_collision.restore_local();
         self.bump_needs_rearm = true;
@@ -547,21 +860,12 @@ impl EntityManager {
     }
 
     fn status(&mut self, value: impl Into<String>) {
-        let mut text = value.into();
-        if self.deleter_original.is_some() {
-            text.push_str(" | Deleter disabled");
-        }
-        if self.timer_original.is_some() {
-            text.push_str(" | Timer disabled");
-        }
-        if self.practice_tainted {
-            text.push_str(" | Practice run; leaderboard off");
-        }
         self.status = GameStatus {
             level_name: self.active_level.clone(),
-            status: text,
+            status: value.into(),
             remote_visible_count: self.actors.values().filter(|a| a.object.valid()).count() as u32,
             gameplay_ready: self.gameplay_ready,
+            native_stopwatch_seconds: None,
         };
     }
 
@@ -604,14 +908,33 @@ impl EntityManager {
             )
             .and_then(|value| value.object())
             .unwrap_or_default();
-        self.local_car = self.controller.get_object("carRef");
-        if !self.local_car.valid() {
-            self.local_car = self
-                .controller
+        let managed = net.managed_match();
+        let car = if managed {
+            Object::default()
+        } else {
+            self.controller.get_object("carRef")
+        };
+        let pawn = if managed || !car.valid() {
+            self.controller
                 .call("K2_GetPawn", &[], "ReturnValue")
                 .and_then(|v| v.object())
-                .unwrap_or_default();
-        }
+                .unwrap_or_default()
+        } else {
+            Object::default()
+        };
+        self.local_car = if managed {
+            // The controller possesses BP_BlueWarp_C during level travel.
+            // Only its actual driving pawn can receive a multiplayer spawn.
+            if pawn.valid() && is_managed_car(&pawn.class_name()) {
+                pawn
+            } else {
+                Object::default()
+            }
+        } else if car.valid() {
+            car
+        } else {
+            pawn
+        };
         self.world.valid()
             && self.game_instance.valid()
             && self.controller.world() == self.world
@@ -627,6 +950,8 @@ impl EntityManager {
         if !rules.deleter_enabled {
             let deleter = if self.deleter_controller.valid()
                 && self.deleter_controller.world() == self.world
+                && self.deleter_controller.get_object("carRef") == self.local_car
+                && !self.local_car.is_null()
             {
                 self.deleter_controller
             } else {
@@ -635,7 +960,7 @@ impl EntityManager {
                     .is_none_or(|deadline| now >= deadline)
                 {
                     self.next_deleter_resolve = Some(now + DISCOVERY_INTERVAL);
-                    find_first("deleterController_C")
+                    self.personal_deleter(self.local_car).unwrap_or_default()
                 } else {
                     Object::default()
                 }
@@ -646,10 +971,12 @@ impl EntityManager {
                 }
                 self.deleter_controller = deleter;
                 self.deleter_enable_pending = false;
-                if self.deleter_original.is_none() {
-                    self.deleter_original = deleter.get_bool("ambienceMode");
+                if self.deleter_original.is_none()
+                    && let Some(original) = deleter.get_bool("ambienceMode")
+                    && deleter.invoke("disableDeleterForAmbienceMode", &[])
+                {
+                    self.deleter_original = Some(original);
                 }
-                let _ = deleter.invoke("disableDeleterForAmbienceMode", &[]);
                 self.practice_tainted = true;
             }
         } else if self.deleter_original.is_some() {
@@ -800,6 +1127,9 @@ impl EntityManager {
     fn remove_remote(&mut self, id: u32) {
         self.remotes.remove(&id);
         self.hud.remove(id);
+        if self.spectator.target_id() == Some(id) {
+            self.spectator.detach_target();
+        }
         if let Some(actor) = self.actors.remove(&id)
             && actor.object.valid()
         {
@@ -819,9 +1149,23 @@ impl EntityManager {
             return;
         }
         self.next_ghost_resolve = Some(now + DISCOVERY_INTERVAL);
-        self.ghost_class = find("/Game/ghosts/ghostCar.ghostCar_C");
-        if !self.ghost_class.valid() {
-            self.ghost_class = find("/Game/ghosts/ghostCar.ghostCar.GeneratedClass");
+        self.ghost_class = find(GHOST_CLASS);
+        if !self.ghost_class.valid() && !self.ghost_load_attempted && !self.remotes.is_empty() {
+            self.ghost_load_attempted = true;
+            // The base game may never load its replay class when starting
+            // a track without a downloaded leaderboard ghost.
+            let asset = load_asset(GHOST_ASSET);
+            let generated = asset.get_object("GeneratedClass");
+            self.ghost_class = if generated.valid() {
+                generated
+            } else {
+                find(GHOST_CLASS)
+            };
+            log(if self.ghost_class.valid() {
+                "Loaded Neodash's remote car class."
+            } else {
+                "Could not load Neodash's remote car class."
+            });
         }
     }
 
@@ -843,33 +1187,25 @@ impl EntityManager {
         }
     }
 
-    fn install_native_hooks(&mut self, now: Instant) {
+    fn install_native_hooks(&mut self, now: Instant, connected: bool) {
         if self
             .last_hook_attempt
-            .is_some_and(|last| now.duration_since(last) < DISCOVERY_INTERVAL)
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(125))
         {
             return;
         }
         self.last_hook_attempt = Some(now);
-        // Registration is idempotent in the bridge.  These names are the
-        // exact v3.0.1-safe hooks used by the former C++ implementation.
-        let mut finish_ready = self.finish_hook_ready;
-        for (class, function) in [
-            ("PC_MainMenu_C", "InpActEvt_pause_K2Node_InputActionEvent_1"),
-            ("GameModeSinglePlayer_C", "LevelReset"),
-            ("GameModeSinglePlayer_C", "playerMapFinish"),
-            ("leaderboardManager_C", "submitMapFinishTime"),
-            ("piston_C", "calculateNewAlpha"),
-            ("rotor_C", "calculateNewAlpha"),
-            ("beamTrap_C", "updateLocation"),
-            ("spinDecor_C", "ReceiveTick"),
-        ] {
-            let installed = hook(class, function);
-            if class == "GameModeSinglePlayer_C" && function == "playerMapFinish" {
-                finish_ready |= installed;
-            }
+        // A class that has yet to load can still require a global search.
+        // Spread these misses across frames and defer the map actors offline.
+        let count = if connected { NATIVE_HOOKS.len() } else { 3 };
+        let index = self.next_native_hook % count;
+        self.next_native_hook = (index + 1) % count;
+        let (class, function) = NATIVE_HOOKS[index];
+        let wake_after = matches!(function, NATIVE_PAUSE_INPUT | "ActuallyReturnToMenu");
+        let installed = hook(class, function, wake_after);
+        if index == 0 {
+            self.finish_hook_ready = installed;
         }
-        self.finish_hook_ready = finish_ready;
     }
 
     fn publish_event_policy(&self, allow_native_loading_reset: bool) {
@@ -880,11 +1216,14 @@ impl EntityManager {
         if self.practice_tainted {
             flags |= 2;
         }
-        if self.managed_match && self.start_allowed {
+        if self.managed_race {
             flags |= 4;
         }
         if allow_native_loading_reset {
             flags |= 8;
+        }
+        if self.may_switch_spectator_camera {
+            flags |= SPECTATOR_CAMERA_EVENT_POLICY;
         }
         set_event_policy(flags);
     }
@@ -892,6 +1231,11 @@ impl EntityManager {
     fn native_loading_reset_allowed(&self, now: Instant) -> bool {
         self.managed_match
             && self.session_active
+            && self
+                .native_load_deadline
+                .is_some_and(|deadline| now < deadline)
+            && self.native_load_epoch == self.epoch
+            && self.game_instance.valid()
             && native_load_binding_matches(
                 &self.session_map_id,
                 &ApprovedMap {
@@ -907,12 +1251,17 @@ impl EntityManager {
                     .get_string("currentlLevelID.levelName_16_56B9FAFA4240C9D92AB904AE3B064569")
                     .unwrap_or_default(),
             )
-            && self
-                .native_load_deadline
-                .is_some_and(|deadline| now < deadline)
-            && self.native_load_epoch == self.epoch
-            && self.game_instance.valid()
-            && self.game_instance.get_bool("isLoadingLevel") == Some(true)
+            && (!self.pending_load_finish.is_null()
+                || self.game_instance.get_bool("isLoadingLevel") == Some(true)
+                || self.native_handoff_pending()
+                || !self.gameplay_ready)
+    }
+
+    fn native_handoff_pending(&self) -> bool {
+        native_handoff_pending(
+            self.game_mode.get_bool("isWarpingtoNewMap"),
+            self.game_mode.get_bool("waitingForLoadLevelFinish"),
+        )
     }
 
     fn cached_scalar_speed(&mut self, actor: Object) -> Option<f64> {
@@ -946,7 +1295,8 @@ impl EntityManager {
 
     fn sync_level_motion(&mut self, object: Object, name: &str, seconds: f64) -> Option<bool> {
         use super::{piston_phase, rotor_phase};
-        if !self.synchronized
+        if !matches!(name, "updateLocation" | "calculateNewAlpha" | "ReceiveTick")
+            || !self.synchronized
             || !seconds.is_finite()
             || seconds < 0.0
             || !object.valid()
@@ -1030,7 +1380,9 @@ impl EntityManager {
                 net.set_appearance(appearance);
             }
         }
-        let origin = self.world_origin();
+        let Some(origin) = self.read_world_origin() else {
+            return;
+        };
         let motion_time = now.duration_since(self.motion_origin).as_secs_f64();
         let refresh_lifetime = self
             .last_lifetime_refresh
@@ -1060,6 +1412,7 @@ impl EntityManager {
                 collision_enabled: false,
                 collision_configured: false,
                 next_collision_attempt: now,
+                reported_spawn_failure: false,
             });
             if !actor.object.valid()
                 && now >= state.next_spawn_attempt
@@ -1077,9 +1430,47 @@ impl EntityManager {
                     );
                     let _ =
                         candidate.invoke("SetActorTickEnabled", &[Arg::bool("bEnabled", false)]);
+                    for component in [
+                        "Mesh",
+                        "wheelBackLeft",
+                        "wheelBackRight",
+                        "wheelFrontLeft",
+                        "wheelFrontRight",
+                    ] {
+                        let mesh = candidate.get_object(component);
+                        if mesh.valid() {
+                            let _ = mesh.invoke(
+                                "SetVisibility",
+                                &[
+                                    Arg::bool("bNewVisibility", true),
+                                    Arg::bool("bPropagateToChildren", false),
+                                ],
+                            );
+                            let _ = mesh.invoke(
+                                "SetHiddenInGame",
+                                &[
+                                    Arg::bool("NewHidden", false),
+                                    Arg::bool("bPropagateToChildren", false),
+                                ],
+                            );
+                        }
+                    }
                     let _ = candidate
                         .invoke("SetLifeSpan", &[Arg::float("InLifespan", GHOST_LIFETIME)]);
                     actor.object = candidate;
+                    log(&format!("Created remote car for player {id}."));
+                    actor.collision_enabled = false;
+                    actor.collision_configured = false;
+                    actor.next_collision_attempt = now;
+                    state.next_identity_refresh = now;
+                    state.appearance_applied = false;
+                    state.appearance_attempts = 0;
+                    state.next_appearance_attempt = now;
+                } else if !actor.reported_spawn_failure {
+                    actor.reported_spawn_failure = true;
+                    log(&format!(
+                        "Native spawn returned no remote car for player {id}."
+                    ));
                 }
             }
             if !actor.object.valid() {
@@ -1274,6 +1665,77 @@ impl EntityManager {
         }
     }
 
+    fn update_spectator(
+        &mut self,
+        net: &crate::network::NetworkManager,
+        cycle: bool,
+        toggle_view: bool,
+        now: Instant,
+        delta: f32,
+    ) -> bool {
+        if !net.is_eliminated() || net.match_phase() != 5 {
+            self.spectator.restore(self.local_car);
+            return false;
+        }
+        let Some(origin) = self.read_world_origin() else {
+            return true;
+        };
+        let motion_time = now.duration_since(self.motion_origin).as_secs_f64();
+        let targets: Vec<_> = self
+            .actors
+            .iter()
+            .filter_map(|(&player_id, actor)| {
+                let pose = self.remotes.get(&player_id)?.motion.sample(motion_time);
+                Some(SpectatorTarget {
+                    player_id,
+                    actor: actor.object,
+                    position: std::array::from_fn(|i| {
+                        (pose.position[i] - f64::from(origin[i])) as f32
+                    }),
+                    yaw: pose.rotation[1] as f32,
+                    camera: pose.camera,
+                })
+            })
+            .collect();
+        let car = if self.local_car.valid() {
+            self.local_car
+        } else {
+            let car = self.controller.get_object("carRef");
+            if car.valid() && car.world() == self.world {
+                car
+            } else {
+                Object::default()
+            }
+        };
+        let can_use_controls = !self.native_pause_open();
+        if toggle_view && can_use_controls && !targets.is_empty() {
+            self.spectator.toggle_view();
+        }
+        let view = self.spectator.update(
+            car,
+            self.controller,
+            &targets,
+            cycle && can_use_controls,
+            origin,
+            delta,
+        );
+        match view {
+            SpectatorUpdate::Following(id, mode) => {
+                let name = crate::ui::banner_label(&net.get_player_name(id), 24);
+                self.status(format!(
+                    "Spectating {name} · {mode} · F Camera · R Next player"
+                ));
+            }
+            SpectatorUpdate::WaitingForRacer => {
+                self.status("Spectating · Waiting for an active racer")
+            }
+            SpectatorUpdate::Unavailable => {
+                self.status("Spectating · Waiting for the race camera");
+            }
+        }
+        true
+    }
+
     fn verify_anchor<N: NetworkPort>(&mut self, net: &mut N) {
         if self.native_start_anchor_verified {
             return;
@@ -1293,26 +1755,50 @@ impl EntityManager {
         if !map.content_verified || !map.expected_start_present {
             return;
         }
-        let start = find_first("startLine_C");
-        if !start.valid() || start.world() != self.world {
+        let Some((start, anchor)) = self.native_start_anchor() else {
             return;
+        };
+        let verified = if map.local_campaign {
+            let origin = self.world_origin();
+            start
+                .call("K2_GetActorLocation", &[], "ReturnValue")
+                .and_then(|value| value.vec3())
+                .is_some_and(|position| {
+                    campaign_anchor_matches(
+                        Vec3 {
+                            x: position[0] + origin[0] as f32,
+                            y: position[1] + origin[1] as f32,
+                            z: position[2] + origin[2] as f32,
+                        },
+                        expected.position,
+                        &anchor,
+                    )
+                })
+        } else {
+            anchor.matches(&expected)
+        };
+        if verified {
+            self.native_start_anchor_verified = true;
+            net.set_native_start_anchor_verified(true);
+            log(&format!("Native start verified: {}", map.native_id));
         }
-        let Some(values) = start.call_multi(
+    }
+
+    fn native_start_anchor(&self) -> Option<(Object, Anchor)> {
+        let start = self.native_start_line();
+        if !native_start_replaced(self.replaced_start_line, start) {
+            return None;
+        }
+        let values = start.call_multi(
             "calculateSpawnLocation",
             &[],
             &["spawnLocation", "spawnRotation"],
-        ) else {
-            return;
-        };
+        )?;
         let [position, rotation] = values.as_slice() else {
-            return;
+            return None;
         };
-        let Some(position) = position.vec3() else {
-            return;
-        };
-        let Some(rotation) = rotation.vec3() else {
-            return;
-        };
+        let position = position.vec3()?;
+        let rotation = rotation.vec3()?;
         let origin = self.world_origin();
         let anchor = Anchor {
             position: Vec3 {
@@ -1326,69 +1812,155 @@ impl EntityManager {
                 z: rotation[2],
             },
         };
-        if anchor.matches(&expected) {
-            self.native_start_anchor_verified = true;
-            net.set_native_start_anchor_verified(true);
+        Some((start, anchor))
+    }
+
+    fn native_start_line(&self) -> Object {
+        let car_start = self.local_car.get_object("startLineRef");
+        if car_start != self.replaced_start_line
+            && car_start.valid()
+            && car_start.world() == self.world
+        {
+            return car_start;
+        }
+        let start = find_first("startLine_C");
+        if start.valid() && start.world() == self.world {
+            start
+        } else {
+            Object::default()
         }
     }
 
-    fn apply_spawn<N: NetworkPort>(&mut self, net: &mut N) {
+    fn receive_spawn<N: NetworkPort>(&mut self, net: &mut N, now: Instant) {
         if let Some(grant) = net.take_spawn_grant() {
-            self.pending_spawn = Some(SpawnGrant {
-                map_epoch: grant.map_epoch,
-                round_id: grant.round_id,
-                spawn_generation: grant.spawn_generation,
-                origin: [grant.origin_x, grant.origin_y, grant.origin_z],
-                pose: Pose {
-                    position: Vec3 {
-                        x: grant.pos_x,
-                        y: grant.pos_y,
-                        z: grant.pos_z,
+            self.retry_requested = None;
+            self.pending_spawn = Some(PendingSpawn {
+                grant: SpawnGrant {
+                    map_epoch: grant.map_epoch,
+                    round_id: grant.round_id,
+                    spawn_generation: grant.spawn_generation,
+                    origin: [grant.origin_x, grant.origin_y, grant.origin_z],
+                    pose: Pose {
+                        position: Vec3 {
+                            x: grant.pos_x,
+                            y: grant.pos_y,
+                            z: grant.pos_z,
+                        },
+                        rotation: Vec3 {
+                            x: grant.pitch,
+                            y: grant.yaw,
+                            z: grant.roll,
+                        },
+                        progress: -1.0,
                     },
-                    rotation: Vec3 {
-                        x: grant.pitch,
-                        y: grant.yaw,
-                        z: grant.roll,
-                    },
-                    progress: -1.0,
                 },
+                deadline: now + NATIVE_RESPAWN_TIMEOUT,
+                reset_started: false,
+                blocker: "waiting for the verified native start",
+                dev_teleport: grant.dev_teleport,
+                spawn_slot: grant.spawn_slot,
+                race_elapsed_ms: grant.race_elapsed_ms,
+                deleter_rebased: false,
             });
         }
-        let Some(grant) = self.pending_spawn else {
+        let Some(pending) = self.pending_spawn else {
             return;
         };
         if !grant_is_current(
-            grant,
+            pending.grant,
             self.epoch,
             net.round_id(),
             net.spawn_generation(),
             true,
         ) {
             self.pending_spawn = None;
-            return;
+        } else if now >= pending.deadline {
+            self.pending_spawn = None;
+            self.native_start_anchor_verified = false;
+            net.set_native_start_anchor_verified(false);
+            log(&format!(
+                "Neodash spawn timed out for {} (round {}, generation {}): {}.",
+                self.active_level,
+                pending.grant.round_id,
+                pending.grant.spawn_generation,
+                pending.blocker
+            ));
         }
+    }
+
+    fn apply_spawn<N: NetworkPort>(&mut self, net: &N) {
+        let Some(mut pending) = self.pending_spawn else {
+            return;
+        };
         if !self.native_start_anchor_verified {
             return;
         }
-        if self.reset_spawn != Some((grant.round_id, grant.spawn_generation)) {
-            // This is the sole server-authorized native reset. Publish the
-            // exemption before ProcessEvent so the re-entrant C++ hook lets
-            // it through instead of turning it into a player death/retry.
-            self.allow_managed_reset = true;
-            self.discard_local_correction = true;
-            self.publish_event_policy(true);
-            let reset = self.game_mode.invoke("LevelReset", &[]);
-            self.allow_managed_reset = false;
-            self.publish_event_policy(false);
-            if !reset {
+        let grant = pending.grant;
+        if !pending.reset_started {
+            if !self.gameplay_ready {
+                pending.blocker = "waiting for the current world pawn";
+                self.pending_spawn = Some(pending);
                 return;
             }
-            self.reset_spawn = Some((grant.round_id, grant.spawn_generation));
-            self.on_local_restart();
+            let reset_car = needs_native_car_reset(
+                pending.dev_teleport,
+                self.authorized_spawn.is_some() || pending.race_elapsed_ms != 0,
+                self.local_car.get_bool("isDead") == Some(true),
+            );
+            if reset_car {
+                // These are the same arguments as the car's native R input.
+                // Reset only the authorized pawn and keep the current world.
+                self.allow_managed_reset = true;
+                self.discard_local_correction = true;
+                self.publish_event_policy(true);
+                let reset = self.local_car.invoke(
+                    "resetCar",
+                    &[Arg::bool("resetCamera", true), Arg::bool("newLevel", false)],
+                );
+                self.allow_managed_reset = false;
+                self.publish_event_policy(false);
+                if !reset {
+                    pending.blocker = "native resetCar could not be called";
+                    self.pending_spawn = Some(pending);
+                    return;
+                }
+                self.on_local_restart();
+            }
+            pending.reset_started = true;
+        }
+        if !pending.deleter_rebased
+            && !pending.dev_teleport
+            && pending.race_elapsed_ms != 0
+            && net.rules().deleter_enabled
+            && net.rules().timer_enabled
+        {
+            if !self.rebase_deleter(pending.race_elapsed_ms) {
+                pending.blocker = "waiting for Neodash's Deleter schedule";
+                self.pending_spawn = Some(pending);
+                return;
+            }
+            pending.deleter_rebased = true;
+        }
+        let blocked = if !self.gameplay_ready {
+            Some("waiting for the current world pawn")
+        } else if self.local_car.get_bool("isDead") == Some(true) {
+            Some("native pawn is still dead")
+        } else if self.local_car.get_bool("isInSpawnAnimation") == Some(true) {
+            Some("native spawn animation is still active")
+        } else {
+            None
+        };
+        if let Some(blocker) = blocked {
+            pending.blocker = blocker;
+            self.pending_spawn = Some(pending);
             return;
         }
-        let origin = self.world_origin();
-        let position = [
+        let Some(origin) = self.read_world_origin() else {
+            pending.blocker = "native world origin unavailable";
+            self.pending_spawn = Some(pending);
+            return;
+        };
+        let mut position = [
             (f64::from(grant.origin[0]) + f64::from(grant.pose.position.x) - f64::from(origin[0]))
                 as f32,
             (f64::from(grant.origin[1]) + f64::from(grant.pose.position.y) - f64::from(origin[1]))
@@ -1396,20 +1968,40 @@ impl EntityManager {
             (f64::from(grant.origin[2]) + f64::from(grant.pose.position.z) - f64::from(origin[2]))
                 as f32,
         ];
+        let mut rotation = [
+            grant.pose.rotation.x,
+            grant.pose.rotation.y,
+            grant.pose.rotation.z,
+        ];
+        if net.approved_map().local_campaign && !pending.dev_teleport {
+            // The grant still authorizes the round, life and epoch. For this
+            // loopback catalog only, resolve its marker to Neodash's spawn.
+            let Some((_, anchor)) = self.native_start_anchor() else {
+                pending.blocker = "native start marker unavailable after reset";
+                self.pending_spawn = Some(pending);
+                return;
+            };
+            if !anchor.position.finite() || !anchor.rotation.finite() {
+                pending.blocker = "native start returned an invalid pose";
+                self.pending_spawn = Some(pending);
+                return;
+            }
+            let [offset_x, offset_y] =
+                crate::protocol::spawn_grid_offset(pending.spawn_slot, anchor.rotation.y);
+            position = [
+                anchor.position.x - origin[0] as f32 + offset_x,
+                anchor.position.y - origin[1] as f32 + offset_y,
+                anchor.position.z - origin[2] as f32,
+            ];
+            rotation = [anchor.rotation.x, anchor.rotation.y, anchor.rotation.z];
+        }
         let moved = self
             .local_car
             .call(
                 "K2_SetActorLocationAndRotation",
                 &[
                     Arg::vec3("NewLocation", position),
-                    Arg::rot3(
-                        "NewRotation",
-                        [
-                            grant.pose.rotation.x,
-                            grant.pose.rotation.y,
-                            grant.pose.rotation.z,
-                        ],
-                    ),
+                    Arg::rot3("NewRotation", rotation),
                     Arg::bool("bSweep", false),
                     Arg::bool("bTeleport", true),
                 ],
@@ -1418,17 +2010,24 @@ impl EntityManager {
             .and_then(|value| value.boolean())
             .unwrap_or(false);
         if !moved {
+            pending.blocker = "native pawn rejected the authorized pose";
+            self.pending_spawn = Some(pending);
             return;
         }
-        let root = self.local_car.get_object("RootComponent");
-        let _ = root.invoke(
+        let mesh = self.local_car.get_object("Mesh");
+        let physics_body = if mesh.valid() {
+            mesh
+        } else {
+            self.local_car.get_object("RootComponent")
+        };
+        let _ = physics_body.invoke(
             "SetAllPhysicsLinearVelocity",
             &[
                 Arg::vec3("NewVel", [0.0; 3]),
                 Arg::bool("bAddToCurrent", false),
             ],
         );
-        let _ = root.invoke(
+        let _ = physics_body.invoke(
             "SetAllPhysicsAngularVelocityInDegrees",
             &[
                 Arg::vec3("NewAngVel", [0.0; 3]),
@@ -1436,12 +2035,67 @@ impl EntityManager {
             ],
         );
         self.authorized_spawn = Some((grant.round_id, grant.spawn_generation));
+        self.reported_death = false;
+        self.next_stopwatch_sync = None;
         self.discard_local_correction = true;
         self.emergency_disable_contacts();
         self.local_collision.restore_local();
         self.bump_needs_rearm = true;
         self.bump_allowance = 300.0;
         self.pending_spawn = None;
+        self.last_send = None;
+        #[cfg(feature = "dev-tools")]
+        log(&format!(
+            "Applied native spawn for {} (pid {}, epoch {}, round {}, generation {}, chase offset {} ms).",
+            self.active_level,
+            std::process::id(),
+            grant.map_epoch,
+            grant.round_id,
+            grant.spawn_generation,
+            pending.race_elapsed_ms,
+        ));
+    }
+
+    fn personal_deleter(&self, car: Object) -> Option<Object> {
+        if car.is_null() || car != self.local_car || car.world() != self.world {
+            return None;
+        }
+        let deleter = car.get_object("deleterControllerRef");
+        (deleter.valid()
+            && deleter.world() == self.world
+            && personal_deleter_owner(self.local_car, car, deleter.get_object("carRef")))
+        .then_some(deleter)
+    }
+
+    fn rebase_deleter(&self, race_elapsed_ms: u32) -> bool {
+        let Some(deleter) = self.personal_deleter(self.local_car) else {
+            return false;
+        };
+        let Some(mut times) = self
+            .game_instance
+            .array_f32_read_bounded("deleterTimePoints", 512)
+        else {
+            return false;
+        };
+        if times.len() < 2 {
+            return true;
+        }
+        let Some(mut positions) = self
+            .game_instance
+            .array_f32_read_bounded("deleterPosPoints", 512)
+        else {
+            return false;
+        };
+        let Some(difficulty) = self.game_instance.get_float(DELETER_DIFFICULTY) else {
+            return false;
+        };
+        // resetCar copied these arrays from the game instance. Only this
+        // client's controller gets the shifted curve for this spawn.
+        deleter.array_len("timePointsArray") == times.len()
+            && deleter.array_len("positionPointsArray") == positions.len()
+            && offset_deleter_curve(&mut times, &mut positions, race_elapsed_ms, difficulty)
+            && deleter.array_f32_write("timePointsArray", &times)
+            && deleter.array_f32_write("positionPointsArray", &positions)
     }
 
     fn update_managed_input<N: NetworkPort>(&mut self, net: &N) {
@@ -1470,6 +2124,7 @@ impl EntityManager {
             return;
         }
         let may_drive = net.start_allowed()
+            && self.retry_requested.is_none()
             && self.authorized_spawn == Some((net.round_id(), net.spawn_generation()));
         if let Some(function) = input_action(self.managed_input_held, may_drive) {
             if !self.local_car.invoke(
@@ -1490,6 +2145,10 @@ impl EntityManager {
     }
 
     fn world_origin(&self) -> [i32; 3] {
+        self.read_world_origin().unwrap_or([0; 3])
+    }
+
+    fn read_world_origin(&self) -> Option<[i32; 3]> {
         find("/Script/Engine.Default__GameplayStatics")
             .call(
                 "GetWorldOriginLocation",
@@ -1497,7 +2156,48 @@ impl EntityManager {
                 "ReturnValue",
             )
             .and_then(|value| value.int_vec3())
-            .unwrap_or([0; 3])
+    }
+
+    fn sync_native_stopwatch(&mut self, net: &crate::network::NetworkManager, now: Instant) {
+        let elapsed = net.race_time_seconds();
+        if !net.rules().timer_enabled
+            || elapsed < 0.0
+            || self.authorized_spawn != Some((net.round_id(), net.spawn_generation()))
+            || self.pending_spawn.is_some()
+            || self.retry_requested.is_some()
+        {
+            return;
+        }
+        if self.next_stopwatch_sync.is_none_or(|next| now >= next) {
+            self.next_stopwatch_sync = Some(now + STOPWATCH_SYNC_INTERVAL);
+            let gameplay = find("/Script/Engine.Default__GameplayStatics");
+            if let Some(values) = gameplay.call_multi(
+                "GetAccurateRealTime",
+                &[Arg::object("WorldContextObject", self.world)],
+                &["Seconds", "PartialSeconds"],
+            ) && let [seconds, fraction] = values.as_slice()
+                && let (Some(seconds), Some(fraction)) = (seconds.int(), fraction.float())
+                && let Some(start) = native_stopwatch_start(seconds, fraction, elapsed)
+            {
+                // The native stopwatch computes real time minus its start
+                // and accumulated pause. Escape and retries leave the
+                // multiplayer race clock running.
+                let _ = self.local_car.set("stopWatchStartTime", Value::F32(start));
+                let _ = self.local_car.set("pauseTime", Value::F32(0.0));
+                if self.local_car.get_bool("isStopwatchPausedInSpectateMode") == Some(true) {
+                    let _ = self
+                        .local_car
+                        .set("isStopwatchPausedInSpectateMode", Value::Bool(false));
+                }
+            }
+        }
+        if !cfg!(feature = "dev-tools") {
+            self.status.native_stopwatch_seconds = self
+                .local_car
+                .call("getStopwatchCurrentTime", &[], "time")
+                .and_then(|value| value.float())
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
+        }
     }
 
     fn locally_paused(&self) -> bool {
@@ -1509,6 +2209,28 @@ impl EntityManager {
             )
             .and_then(|value| value.boolean())
             .unwrap_or(false)
+    }
+
+    // Let Neodash handle its pause widget and input. Clear only the engine's
+    // pause on the verified multiplayer world, even while the clock is stale.
+    fn resume_managed_world(&self) {
+        if !self.locally_paused() {
+            return;
+        }
+        let resumed = find("/Script/Engine.Default__GameplayStatics").call(
+            "SetGamePaused",
+            &[
+                Arg::object("WorldContextObject", self.world),
+                Arg::bool("bPaused", false),
+            ],
+            "ReturnValue",
+        );
+        if resumed.is_some() && !self.locally_paused() {
+            log(&format!(
+                "Kept the multiplayer world running with the native menu open (pid {}).",
+                std::process::id()
+            ));
+        }
     }
 
     fn approved_level_source(&self, map: &ApprovedMap) -> Option<String> {
@@ -1531,27 +2253,26 @@ impl EntityManager {
     /// Uses the exact native browser loader.  The bridge performs all struct
     /// copies by reflected property identity; Rust only selects a catalog
     /// entry whose native level-name matches the approved server map.
-    fn request_managed_travel<N: NetworkPort>(&mut self, net: &mut N, now: Instant) -> bool {
+    fn request_managed_travel<N: NetworkPort>(
+        &mut self,
+        net: &mut N,
+        now: Instant,
+    ) -> &'static str {
+        if !net.has_session() || net.session_map().is_empty() {
+            return "Waiting for the match server to assign a level";
+        }
+        if !managed_travel_phase(net.match_phase()) {
+            return "Waiting for the match server to start loading";
+        }
         let map = net.approved_map();
-        if !net.managed_match()
-            || !net.has_session()
-            || !self.world.valid()
-            || !self.game_instance.valid()
-            || !map.content_verified
-            || map.native_id.is_empty()
-            || map.native_path.is_empty()
-            || map.id != net.session_map()
-        {
-            return false;
+        if map.id != net.session_map() {
+            return self.travel_blocker("Waiting for the selected map manifest from the lobby");
+        }
+        if !map.content_verified || map.native_id.is_empty() || map.native_path.is_empty() {
+            return self.travel_blocker("Waiting for the installed level to pass verification");
         }
         if self.game_instance.get_bool("isLoadingLevel") == Some(true) {
-            return true;
-        }
-        if self
-            .next_managed_travel_attempt
-            .is_some_and(|retry| now < retry)
-        {
-            return false;
+            return LOADING_SELECTED_MAP;
         }
         let target = format!("{}:{}", map.native_id, map.content_hash);
         if self.requested_travel == target
@@ -1559,20 +2280,68 @@ impl EntityManager {
                 .native_load_deadline
                 .is_some_and(|deadline| now < deadline)
         {
-            return true;
+            return LOADING_SELECTED_MAP;
         }
-        let class = find("/Game/mapSaveAndLoad/mapSaverAndLoader.mapSaverAndLoader_C");
-        if !class.valid() {
-            return false;
+        if self
+            .next_managed_travel_attempt
+            .is_some_and(|retry| now < retry)
+        {
+            return if self.last_travel_blocker.is_empty() {
+                LOADING_SELECTED_MAP
+            } else {
+                self.last_travel_blocker
+            };
         }
-        let loader = spawn(class, self.world, [0.0; 3], [0.0; 3]);
+        self.next_managed_travel_attempt = Some(now + Duration::from_secs(3));
+        // Campaign rotation and replay both reuse the gameplay world. Its
+        // old pawn and level ID can look ready until the loader finishes.
+        let same_world_mode = if self.game_mode.class_name() == "GameModeSinglePlayer_C" {
+            if !hook(GAME_MODE_CLASS, NATIVE_LOAD_FINISH, true) {
+                return self.travel_blocker("Waiting for Neodash's level completion hook");
+            }
+            self.game_mode
+        } else {
+            Object::default()
+        };
+        // The cooked campaign button calls the map loader already placed in
+        // its world. Keep that actor alive for the Blueprint's deferred work.
+        let placed = find_first("mapSaverAndLoader_C");
+        let placed = if placed.valid() && placed.world() == self.world {
+            placed
+        } else {
+            find("/Game/mainMenu/MainMenuMap.MainMenuMap:PersistentLevel.mapSaver_2")
+        };
+        let (loader, spawned) = if placed.valid() && placed.world() == self.world {
+            (placed, false)
+        } else {
+            let class = find("/Game/mapSaveAndLoad/mapSaverAndLoader.mapSaverAndLoader_C");
+            (spawn(class, self.world, [0.0; 3], [0.0; 3]), true)
+        };
         if !loader.valid() {
-            return false;
+            return self.travel_blocker("Neodash's map loader is not available in this world");
         }
         let mut args = vec![Arg::string("levelName", map.native_id.clone())];
         let source = self.approved_level_source(&map);
+        let fallback = if source.is_none() && !map.custom_content {
+            super::campaign::entry(&map.native_id).map(super::campaign::Entry::level_fields)
+        } else {
+            None
+        };
+        let fallback_paths = fallback.as_ref().map(|fields| {
+            fields
+                .iter()
+                .map(|(name, _)| format!("levelId.{name}"))
+                .collect::<Vec<_>>()
+        });
         if let Some(source) = source.as_deref() {
             args.push(Arg::property("levelId", self.game_instance, source));
+        } else if let (Some(fields), Some(paths)) = (&fallback, &fallback_paths) {
+            args.extend(
+                paths
+                    .iter()
+                    .zip(fields.iter())
+                    .map(|(path, (_, value))| Arg::new(path, value.clone())),
+            );
         } else if map.custom_content {
             // The bridge must initialize this parameter struct and resolve
             // these dotted reflected fields before ProcessEvent.
@@ -1585,30 +2354,42 @@ impl EntityManager {
                 map.id.clone(),
             ));
         } else {
-            let _ = loader.invoke("K2_DestroyActor", &[]);
-            return false;
+            if spawned {
+                let _ = loader.invoke("K2_DestroyActor", &[]);
+            }
+            return self.travel_blocker("The selected level is missing its native campaign ID");
         }
         self.native_start_anchor_verified = false;
         net.set_native_start_anchor_verified(false);
         self.requested_travel = target;
-        self.native_load_deadline = Some(now + Duration::from_secs(15));
+        self.native_load_deadline = Some(now + Duration::from_secs(30));
         self.native_load_epoch = self.epoch;
+        self.pending_load_finish = same_world_mode;
+        self.replaced_start_line = self.native_start_line();
         self.native_load_timed_out = false;
-        self.next_managed_travel_attempt = Some(now + Duration::from_secs(3));
         self.gameplay_ready = false;
         self.publish_event_policy(true);
+        let game_mode = if map.custom_content { 3 } else { 2 };
+        let switched = self
+            .game_instance
+            .invoke("switchGameMode", &[Arg::int("newGameMode", game_mode)]);
+        if !switched {
+            self.publish_event_policy(false);
+            self.clear_failed_travel();
+            if spawned && loader.valid() {
+                let _ = loader.invoke("K2_DestroyActor", &[]);
+            }
+            return self.travel_blocker("Neodash rejected the requested game mode");
+        }
         let called = loader.invoke("loadLevelFromIndexOrName", &args);
         self.publish_event_policy(false);
-        if loader.valid() {
-            let _ = loader.invoke("K2_DestroyActor", &[]);
-        }
         if !called {
             self.clear_failed_travel();
-            return false;
+            if spawned && loader.valid() {
+                let _ = loader.invoke("K2_DestroyActor", &[]);
+            }
+            return self.travel_blocker("Neodash rejected the map load request");
         }
-        let _ = self
-            .game_instance
-            .invoke("switchGameMode", &[Arg::int("gameMode", 3)]);
         if let Some(source) = source {
             let _ = self.game_instance.set(
                 "currentlLevelID",
@@ -1617,17 +2398,33 @@ impl EntityManager {
                     path: source,
                 },
             );
+        } else if let Some(fields) = fallback {
+            for (name, value) in fields {
+                let _ = self
+                    .game_instance
+                    .set(&format!("currentlLevelID.{name}"), value);
+            }
         } else {
             let _ = self.game_instance.set(
                 "currentlLevelID.levelName_16_56B9FAFA4240C9D92AB904AE3B064569",
-                Value::String(map.native_id),
+                Value::String(map.native_id.clone()),
             );
             let _ = self.game_instance.set(
                 "currentlLevelID.levelDisplayName_19_23FB8975430762D7D162FE813CE1F78E",
                 Value::String(map.id),
             );
         }
-        true
+        self.last_travel_blocker = "";
+        log(&format!("Requested native map: {}", map.native_id));
+        LOADING_SELECTED_MAP
+    }
+
+    fn travel_blocker(&mut self, message: &'static str) -> &'static str {
+        if self.last_travel_blocker != message {
+            self.last_travel_blocker = message;
+            log(&format!("[RunwayMP] Match travel: {message}.\n"));
+        }
+        message
     }
 
     /// A reflected loader failure did not start native travel. Keep none of
@@ -1635,6 +2432,8 @@ impl EntityManager {
     fn clear_failed_travel(&mut self) {
         self.native_load_deadline = None;
         self.native_load_epoch = 0;
+        self.pending_load_finish = Object::default();
+        self.replaced_start_line = Object::default();
         self.native_load_timed_out = false;
         self.requested_travel.clear();
     }
@@ -1656,6 +2455,11 @@ impl EntityManager {
             }
             self.deleter_enable_pending = false;
             self.deleter_controller = Object::default();
+        } else if self.deleter_original.is_some() && self.deleter_controller.valid() {
+            // Neodash can recreate the wall when resetting the same car.
+            let _ = self
+                .deleter_controller
+                .invoke("disableDeleterForAmbienceMode", &[]);
         }
         self.emergency_disable_contacts();
         self.local_collision.restore_local();
@@ -1667,18 +2471,33 @@ impl EntityManager {
     /// I/O: actions are drained by `update` on the following game tick.
     pub fn on_event(&mut self, object: Object, name: &str) -> bool {
         if let Some(suppress) = self.sync_level_motion(object, name, self.level_seconds()) {
-            self.practice_tainted = true;
-            self.publish_event_policy(false);
+            if !self.practice_tainted {
+                self.practice_tainted = true;
+                self.publish_event_policy(self.native_loading_reset_allowed(Instant::now()));
+            }
             return suppress;
         }
         let class = object.class_name();
-        if name.eq_ignore_ascii_case("InpActEvt_pause_K2Node_InputActionEvent_1")
-            && class.eq_ignore_ascii_case("PC_MainMenu_C")
-            && self.managed_match
-            && self.start_allowed
-        {
-            self.race_menu_requested = true;
+        if native_load_finish(&class, name) {
+            self.on_native_load_finish(object);
+            return false;
+        }
+        if self.managed_match && native_deleter_check(&class, name) {
+            // Neodash kills the calling car when it crosses the position in its
+            // controller reference. A stale or foreign reference must not run.
+            return !self.managed_deleter_enabled || self.personal_deleter(object).is_none();
+        }
+        if self.may_switch_spectator_camera && spectator_camera_input(&class, name) {
+            self.enqueue_spectator_camera_input();
             return true;
+        }
+        if self.managed_race && managed_restart_input(&class, name) {
+            self.enqueue_restart_input();
+            return true;
+        }
+        if self.managed_race && native_car_death(&class, name) {
+            self.enqueue_native_death(object);
+            return false;
         }
         if name.eq_ignore_ascii_case("LevelReset")
             && class.eq_ignore_ascii_case("GameModeSinglePlayer_C")
@@ -1687,7 +2506,6 @@ impl EntityManager {
                 && !self.allow_managed_reset
                 && !self.native_loading_reset_allowed(Instant::now())
             {
-                self.pending_retry_or_death = true;
                 return true;
             }
             self.on_local_restart();
@@ -1729,8 +2547,41 @@ impl EntityManager {
 
     fn update_inner(&mut self, net: &mut crate::network::NetworkManager) -> Result<(), ()> {
         let now = Instant::now();
-        self.install_native_hooks(now);
+        self.install_native_hooks(now, net.connected());
         let (packets, left) = net.poll_game_packets();
+        let crashes = net.take_remote_crashes();
+        if self.synchronized && self.epoch == net.session_epoch() && !crashes.is_empty() {
+            let origin = self.world_origin();
+            let listener = self
+                .controller
+                .get_object("PlayerCameraManager")
+                .call("GetCameraLocation", &[], "ReturnValue")
+                .and_then(|value| value.vec3());
+            for crash in crashes {
+                if self.remotes.get(&crash.player_id).is_some_and(|remote| {
+                    remote.packet.round_id == crash.round_id
+                        && remote.packet.spawn_generation == crash.spawn_generation
+                }) {
+                    self.remove_remote(crash.player_id);
+                }
+                if self.remote_effects.play_death(
+                    self.world,
+                    [
+                        f64::from(crash.origin_x) + f64::from(crash.pos_x),
+                        f64::from(crash.origin_y) + f64::from(crash.pos_y),
+                        f64::from(crash.origin_z) + f64::from(crash.pos_z),
+                    ],
+                    [crash.pitch, crash.yaw, crash.roll],
+                    origin,
+                    listener,
+                ) {
+                    log(&format!(
+                        "Played remote crash for player {}, life {}.",
+                        crash.player_id, crash.spawn_generation
+                    ));
+                }
+            }
+        }
         for id in left {
             self.remove_remote(id);
         }
@@ -1738,8 +2589,10 @@ impl EntityManager {
             self.accept_packet(packet, now);
         }
         self.managed_match = net.managed_match();
-        self.start_allowed = net.start_allowed();
+        self.managed_race = self.managed_match && matches!(net.match_phase(), 3..=6);
+        self.managed_deleter_enabled = net.rules().deleter_enabled;
         self.one_life_match = net.one_life_match();
+        self.may_switch_spectator_camera = net.match_phase() == 5 && net.is_eliminated();
         self.shared_level_seconds = net.level_time_seconds();
         self.shared_level_sample = Some(now);
         let approved = net.approved_map();
@@ -1750,11 +2603,27 @@ impl EntityManager {
         self.approved_content_hash = approved.content_hash.clone();
         self.approved_content_verified = approved.content_verified;
         self.publish_event_policy(self.native_loading_reset_allowed(now));
-        if std::mem::take(&mut self.pending_retry_or_death) {
-            if self.one_life_match {
-                net.report_death();
-            } else {
+        let restart_input = std::mem::take(&mut self.pending_restart_input);
+        let toggle_view = std::mem::take(&mut self.pending_spectator_camera_input);
+        let native_death = std::mem::take(&mut self.pending_native_death);
+        let may_act = net.match_phase() == 5
+            && !net.local_round_complete()
+            && self.authorized_spawn == Some((net.round_id(), net.spawn_generation()));
+        if self
+            .retry_requested
+            .is_some_and(|sent| now.duration_since(sent) >= NATIVE_RESPAWN_TIMEOUT)
+        {
+            self.retry_requested = None;
+        }
+        if may_act && self.pending_spawn.is_none() && self.retry_requested.is_none() {
+            let died = !native_death.is_null() || self.local_car.get_bool("isDead") == Some(true);
+            if died && !self.reported_death {
+                self.reported_death = net.report_death();
+            }
+            if manual_retry_requested(self.one_life_match, restart_input) {
                 net.request_retry();
+                self.retry_requested = Some(now);
+                self.discard_local_correction = true;
             }
         }
         if std::mem::take(&mut self.pending_finish) {
@@ -1776,8 +2645,10 @@ impl EntityManager {
             self.native_load_deadline = None;
             self.native_load_timed_out = false;
             self.requested_travel.clear();
+            self.last_travel_blocker = "";
             self.next_managed_travel_attempt = None;
             self.native_load_epoch = 0;
+            self.pending_load_finish = Object::default();
             self.epoch = 0;
             self.status("Disconnected");
             return Ok(());
@@ -1803,6 +2674,7 @@ impl EntityManager {
         {
             self.native_load_deadline = None;
             self.native_load_timed_out = false;
+            self.pending_load_finish = Object::default();
         }
         if self
             .native_load_deadline
@@ -1825,7 +2697,7 @@ impl EntityManager {
             .unwrap_or_default();
         // The game instance keeps its old level ID in the main menu. Only
         // the current world's game mode may authorize a host announcement.
-        if self.game_mode.class_name() == "GM_MainMenu_C" {
+        if self.game_mode.class_name() == "GM_MainMenu_C" || level.is_empty() {
             if !net.managed_match() && net.host() && !self.last_announced_map.is_empty() {
                 net.select_map("");
             }
@@ -1834,21 +2706,12 @@ impl EntityManager {
             self.reset_world_state(net, false);
             self.active_level = level;
             self.epoch = net.session_epoch();
-            if net.managed_match() && self.request_managed_travel(net, now) {
-                self.status("Loading server-selected level");
+            if net.managed_match() {
+                let status = self.request_managed_travel(net, now);
+                self.status(status);
             } else {
                 self.status("Waiting for level");
             }
-            return Ok(());
-        }
-        if level.is_empty() {
-            if !net.managed_match() && net.host() && !self.last_announced_map.is_empty() {
-                net.select_map("");
-                self.last_announced_map.clear();
-            }
-            self.reset_world_state(net, false);
-            self.active_level.clear();
-            self.status("Waiting for level");
             return Ok(());
         }
         if level != self.active_level {
@@ -1863,8 +2726,9 @@ impl EntityManager {
         if !self.game_mode.valid() || self.game_mode.class_name() != "GameModeSinglePlayer_C" {
             self.reset_world_state(net, false);
             self.epoch = net.session_epoch();
-            if net.managed_match() && self.request_managed_travel(net, now) {
-                self.status("Loading server-selected level");
+            if net.managed_match() {
+                let status = self.request_managed_travel(net, now);
+                self.status(status);
                 return Ok(());
             }
             self.status("Waiting for gameplay");
@@ -1890,6 +2754,7 @@ impl EntityManager {
         }
         if self.epoch != net.session_epoch() {
             self.reset_world_state(net, true);
+            self.clear_failed_travel();
             self.epoch = net.session_epoch();
         }
         let map = net.approved_map();
@@ -1900,23 +2765,13 @@ impl EntityManager {
                 || self.requested_travel != format!("{}:{}", map.native_id, map.content_hash))
         {
             self.reset_world_state(net, true);
-            if self.request_managed_travel(net, now) {
-                self.status("Loading server-selected level");
-            } else {
-                self.status("Server requires verified native travel");
-            }
+            let status = self.request_managed_travel(net, now);
+            self.status(status);
             return Ok(());
         }
         if net.managed_match() && self.game_instance.get_bool("isLoadingLevel") != Some(false) {
             self.status("Waiting for native level loading");
             return Ok(());
-        }
-        if net.managed_match()
-            && self.native_load_epoch == self.epoch
-            && self.requested_travel == format!("{}:{}", map.native_id, map.content_hash)
-        {
-            self.native_load_deadline = None;
-            self.native_load_timed_out = false;
         }
         if !net.managed_match() && self.active_level != net.session_map() {
             self.reset_world_state(net, true);
@@ -1924,27 +2779,96 @@ impl EntityManager {
             return Ok(());
         }
         self.synchronized = true;
+        if keep_native_world_running(net.managed_match(), net.match_phase(), self.synchronized) {
+            self.resume_managed_world();
+        }
+        if net.managed_match()
+            && self.native_load_deadline.is_some()
+            && (!self.pending_load_finish.is_null() || self.native_handoff_pending())
+        {
+            // The loader can clear isLoadingLevel before its native LevelReset
+            // finishes the warp and transfers the car to the selected start.
+            // Keep that reset exempt and withhold Ready until the handoff ends.
+            self.gameplay_ready = false;
+            self.publish_event_policy(self.native_loading_reset_allowed(now));
+            self.status("Waiting for Neodash to finish the level transition");
+            return Ok(());
+        }
+        self.update_server_rules(net);
         self.gameplay_ready = local_car_ready_for_gameplay(
             self.local_car.valid(),
             self.local_car.world() == self.world,
         );
-        if !self.gameplay_ready {
-            self.status("Waiting for local car");
+        if net.managed_match() {
+            self.receive_spawn(net, now);
+        }
+        if net.local_round_complete() {
+            self.pending_spawn = None;
+            self.retry_requested = None;
+            self.update_managed_input(net);
+            let visual_delta = visual_delta_since(&mut self.last_visual_update, now);
+            self.update_ghosts(net, now, false, visual_delta);
+            self.update_remote_hud();
+            if !self.update_spectator(net, restart_input, toggle_view, now, visual_delta) {
+                self.status("Waiting for the round to end");
+            }
             return Ok(());
         }
-        self.update_server_rules(net);
+        if self.spectator.active() {
+            self.spectator.restore(self.local_car);
+        }
+        if !self.gameplay_ready {
+            if net.managed_match() {
+                let current_spawn =
+                    self.authorized_spawn == Some((net.round_id(), net.spawn_generation()));
+                // LevelReset can temporarily unpossess the car. NativeNotReady
+                // during Racing would remove this player from the whole round.
+                if retain_readiness_during_respawn(
+                    net.match_phase(),
+                    current_spawn,
+                    self.pending_spawn.is_some(),
+                ) {
+                    self.apply_spawn(net);
+                    self.status("Waiting for Neodash to respawn the local car");
+                    return Ok(());
+                }
+                net.set_native_start_anchor_verified(false);
+                self.native_start_anchor_verified = false;
+                self.status("Waiting for Neodash to hand over driving controls");
+            } else {
+                self.status("Waiting for local car");
+            }
+            return Ok(());
+        }
         if net.managed_match() {
             self.verify_anchor(net);
+            if self.native_load_epoch == self.epoch && self.native_start_anchor_verified {
+                self.native_load_deadline = None;
+                self.native_load_timed_out = false;
+                self.replaced_start_line = Object::default();
+                self.publish_event_policy(false);
+            }
             net.set_native_finish_hook_supported(self.finish_hook_ready);
             let _ = net.report_native_ready();
             self.practice_tainted = true;
             self.apply_spawn(net);
             self.update_managed_input(net);
+            if self.pending_spawn.is_some() {
+                self.status("Waiting for Neodash to respawn the local car");
+                return Ok(());
+            }
         }
         let correction = queued_correction;
         if self.discard_local_correction {
             self.discard_local_correction = false;
-        } else if let Some(correction) = correction.filter(|p| p.map_epoch == self.epoch) {
+        } else if let Some(correction) = correction.filter(|p| {
+            p.map_epoch == self.epoch
+                && (!net.managed_match()
+                    || (self.retry_requested.is_none()
+                        && !self.reported_death
+                        && !net.local_round_complete()
+                        && self.authorized_spawn == Some((p.round_id, p.spawn_generation))))
+        }) {
             self.emergency_disable_contacts();
             self.bump_needs_rearm = true;
             self.bump_allowance = 300.0;
@@ -1972,8 +2896,10 @@ impl EntityManager {
                 ],
             );
         }
-        let bump_active =
-            net.rules().car_bumps_enabled && !self.locally_paused() && can_bump(self.local_car);
+        let bump_active = net.rules().car_bumps_enabled
+            && !self.reported_death
+            && !self.locally_paused()
+            && can_bump(self.local_car);
         if !bump_active {
             self.bump_needs_rearm = true;
         }
@@ -1987,11 +2913,7 @@ impl EntityManager {
         if !bump_ready {
             self.local_collision.restore_local();
         }
-        let visual_delta = self
-            .last_visual_update
-            .map(|last| now.duration_since(last).as_secs_f32().clamp(0.0, 0.1))
-            .unwrap_or(0.016);
-        self.last_visual_update = Some(now);
+        let visual_delta = visual_delta_since(&mut self.last_visual_update, now);
         self.bump_allowance = (self.bump_allowance + visual_delta * 1200.0).min(300.0);
         let mut combined_bump = [0.0f32; 3];
         for bump in incoming_bumps {
@@ -2020,25 +2942,26 @@ impl EntityManager {
             .last_send
             .is_none_or(|last| now.duration_since(last) >= SEND_INTERVAL)
             && self.local_car.valid()
+            && self.retry_requested.is_none()
+            && !self.reported_death
             && (!net.managed_match()
                 || self.authorized_spawn == Some((net.round_id(), net.spawn_generation()))
                     && net.start_allowed())
-        {
-            let position = self
+            && let Some(origin) = self.read_world_origin()
+            && let Some(position) = self
                 .local_car
                 .call("K2_GetActorLocation", &[], "ReturnValue")
                 .and_then(|v| v.vec3())
-                .unwrap_or([0.0; 3]);
-            let rotation = self
+            && let Some(rotation) = self
                 .local_car
                 .call("K2_GetActorRotation", &[], "ReturnValue")
                 .and_then(|v| v.vec3())
-                .unwrap_or([0.0; 3]);
+        {
             let progress = self.hud.local_progress(self.world).unwrap_or(-1.0);
             NetworkPort::send_local_transform(
                 net,
                 self.epoch,
-                self.world_origin(),
+                origin,
                 Pose {
                     position: Vec3 {
                         x: position[0],
@@ -2060,16 +2983,47 @@ impl EntityManager {
                     }
                     animation
                 },
+                if net.one_life_match() {
+                    capture_player_camera(self.controller)
+                } else {
+                    None
+                },
             );
             self.last_send = Some(now);
         }
-        self.status(if self.ghost_class.valid() {
-            "Sharing driving state"
+        self.status(if self.retry_requested.is_some() {
+            "Waiting for the server to reset the car"
+        } else if self.reported_death {
+            if self.one_life_match {
+                "Waiting for the server to confirm elimination"
+            } else {
+                "Waiting for the server to reset the car"
+            }
+        } else if self.remotes.len()
+            > self
+                .actors
+                .values()
+                .filter(|actor| actor.object.valid())
+                .count()
+        {
+            "Loading remote cars"
         } else {
-            "Loading remote car"
+            "Racing"
         });
+        if net.managed_match() {
+            self.sync_native_stopwatch(net, now);
+        }
         Ok(())
     }
+}
+
+fn native_stopwatch_start(seconds: i32, fraction: f32, elapsed: f64) -> Option<f32> {
+    if seconds < 0 || !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+        return None;
+    }
+    let start = (f64::from(seconds as f32 + fraction) - elapsed) as f32;
+    // Neodash reserves -1 as its uninitialized stopwatch value.
+    (start.is_finite() && start != -1.0).then_some(start)
 }
 
 #[cfg(test)]

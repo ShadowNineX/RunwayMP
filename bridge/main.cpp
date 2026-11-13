@@ -6,6 +6,8 @@
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UAssetRegistry.hpp>
+#include <Unreal/UAssetRegistryHelpers.hpp>
 #include <Unreal/UObjectArray.hpp>
 #include <Unreal/UObject.hpp>
 #include <Unreal/UFunction.hpp>
@@ -45,6 +47,21 @@ extern "C" bool runwaymp_event(std::uint64_t object, const char* function_name);
 extern "C" void runwaymp_shutdown();
 extern "C" bool runwaymp_shutdown_complete();
 extern "C" void runwaymp_fault();
+#ifdef RUNWAYMP_DEV_TOOLS
+extern "C" void runwaymp_debug_tab();
+extern "C" bool runwaymp_debug_tab_enabled();
+
+extern "C" void rm_imgui_bind(ImGuiContext* context, ImGuiMemAllocFunc allocate,
+                               ImGuiMemFreeFunc release, void* user_data) {
+    ImGui::SetCurrentContext(context);
+    ImGui::SetAllocatorFunctions(allocate, release, user_data);
+}
+extern "C" void rm_imgui_text(const char* first, const char* end) {
+    ImGui::TextUnformatted(first, end);
+}
+extern "C" void rm_imgui_separator() { ImGui::Separator(); }
+extern "C" bool rm_imgui_button(const char* label) { return ImGui::Button(label); }
+#endif
 
 void release_all_frames();
 
@@ -504,8 +521,10 @@ struct HookEntry {
     CheckedWeakObject function{};
     std::uintptr_t function_address{};
     UnrealScriptFunction original{};
+    bool wake_after{};
 };
 void fault_once();
+void tick_from_game_thread(bool wake = false);
 std::mutex g_hook_lock;
 std::vector<HookEntry> g_function_hooks;
 
@@ -513,6 +532,7 @@ void hook_dispatch(UObject* context, FFrame& stack, void* result) {
     UFunction* function = stack.CurrentNativeFunction();
     if (!function) function = stack.Node();
     UnrealScriptFunction original{};
+    bool wake_after{};
     {
         std::scoped_lock lock(g_hook_lock);
         const auto entry = std::find_if(g_function_hooks.begin(), g_function_hooks.end(), [function](const HookEntry& candidate) {
@@ -522,6 +542,7 @@ void hook_dispatch(UObject* context, FFrame& stack, void* result) {
         });
         if (entry == g_function_hooks.end()) return;
         original = entry->original;
+        wake_after = entry->wake_after;
     }
     bool suppress = false;
     if (g_events.load() &&
@@ -531,6 +552,7 @@ void hook_dispatch(UObject* context, FFrame& stack, void* result) {
         if (!safe_rust_event(retain(context), utf8_name.c_str(), &suppress)) fault_once();
     }
     if (!suppress && original) original(context, stack, result);
+    if (wake_after) tick_from_game_thread(true);
 }
 
 // 0 = fault/retry, 1 = restored or dead/remove, 2 = safely chained/retain.
@@ -576,7 +598,7 @@ void fault_once() {
     }
 }
 
-void tick_from_game_thread() {
+void tick_from_game_thread(bool wake) {
     if (!g_active.load()) return;
     const DWORD game_thread = g_game_thread_id.load();
     if (!game_thread || GetCurrentThreadId() != game_thread) return;
@@ -590,7 +612,7 @@ void tick_from_game_thread() {
     static thread_local auto last = std::chrono::steady_clock::time_point{};
     if (in_tick) return;
     const auto now = std::chrono::steady_clock::now();
-    if (now - last < std::chrono::milliseconds(16)) return;
+    if (!wake && now - last < std::chrono::milliseconds(16)) return;
     last = now;
     in_tick = true;
     struct Reset { bool& value; ~Reset() { value = false; } } reset{in_tick};
@@ -614,6 +636,13 @@ public:
         ModVersion = STR("rust");
         ModDescription = STR("RunwayMP Rust client bridge");
         ModAuthors = STR("Antigravity");
+#ifdef RUNWAYMP_DEV_TOOLS
+        if (runwaymp_debug_tab_enabled()) {
+            register_tab(STR("RunwayMP Dev"), [](auto*) {
+                if (g_active.load()) runwaymp_debug_tab();
+            });
+        }
+#endif
     }
     void on_unreal_init() override {
         bool expected = false;
@@ -688,7 +717,22 @@ std::uint64_t rm_find_first_impl(const char* class_name) {
 
 std::uint64_t rm_find_impl(const char* object_name) {
     const auto name = wide(object_name);
-    return name.empty() ? 0 : retain(UObjectGlobals::StaticFindObject<UObject*>(nullptr, reinterpret_cast<UObject*>(UObjectGlobals::ANY_PACKAGE), name.c_str()));
+    if (name.empty()) return 0;
+    // Fully qualified paths let v3.0.1 use its deletion-aware object cache
+    // and filter by package before constructing names on a cache miss.
+    auto* outer = name.starts_with(L"/") && name.find(L'.') != std::wstring::npos
+        ? nullptr : reinterpret_cast<UObject*>(UObjectGlobals::ANY_PACKAGE);
+    return retain(UObjectGlobals::FindObject(nullptr, outer, name.c_str()));
+}
+
+std::uint64_t rm_load_asset_impl(const char* object_path) {
+    const auto name = wide(object_path);
+    if (name.empty() || !name.starts_with(L"/Game/")) return 0;
+    auto* registry = static_cast<UAssetRegistry*>(UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer);
+    if (!safe_object(registry)) return 0;
+    auto asset = registry->GetAssetByObjectPath(FName{name.c_str(), FNAME_Add});
+    if (!asset.ObjectPath().GetComparisonIndex()) return 0;
+    return retain(UAssetRegistryHelpers::GetAsset(asset));
 }
 
 bool rm_valid_impl(std::uint64_t handle) { return resolve(handle) != nullptr; }
@@ -959,14 +1003,30 @@ std::uint64_t rm_spawn_impl(std::uint64_t class_handle, std::uint64_t world_hand
     auto* world = static_cast<UWorld*>(world_object);
     const FTransform transform{FRotator{rot3[0], rot3[1], rot3[2]}.Quaternion(),
                                FVector{pos3[0], pos3[1], pos3[2]}, FVector{1.f, 1.f, 1.f}};
-    auto* actor = UGameplayStatics::BeginDeferredActorSpawnFromClass(
-        world, type, transform, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
-    if (!safe_object(actor)) return 0;
     auto* library = UObjectGlobals::FindObject(nullptr, nullptr, STR("/Script/Engine.Default__GameplayStatics"));
+    if (!safe_object(library)) return 0;
+    auto* begin = library->GetFunctionByNameInChain(STR("BeginDeferredActorSpawnFromClass"));
     auto* finish = library ? library->GetFunctionByNameInChain(STR("FinishSpawningActor")) : nullptr;
-    if (!finish) { safe_destroy_actor(actor); return 0; }
-    // Neodash is UE4.26: the generic SDK FTransform may reserve newer bytes,
-    // so this exact layout keeps ReturnValue at the engine's 0x40 offset.
+    if (!begin || !finish) return 0;
+    // Use the installed UE4.26 reflection layout for both calls. This avoids
+    // depending on the SDK's optional native GameplayStatics function cache.
+    struct BeginParams {
+        UWorld* WorldContextObject{};
+        UClass* ActorClass{};
+        FTransform_AsPre500 SpawnTransform{};
+        ESpawnActorCollisionHandlingMethod CollisionHandlingOverride{};
+        AActor* Owner{};
+        AActor* ReturnValue{};
+    } begin_params{};
+    static_assert(offsetof(BeginParams, SpawnTransform) == 0x10);
+    static_assert(offsetof(BeginParams, CollisionHandlingOverride) == 0x40);
+    static_assert(offsetof(BeginParams, ReturnValue) == 0x50);
+    begin_params.WorldContextObject = world;
+    begin_params.ActorClass = type;
+    begin_params.SpawnTransform = transform;
+    begin_params.CollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    if (!safe_process_event(library, begin, &begin_params) || !safe_object(begin_params.ReturnValue)) return 0;
+    auto* actor = begin_params.ReturnValue;
     struct FinishParams {
         AActor* Actor{};
         FTransform_AsPre500 SpawnTransform{};
@@ -1011,27 +1071,30 @@ std::uint64_t rm_array_object_impl(std::uint64_t handle, const char* property_pa
     return retain(static_cast<FObjectProperty*>(array_property->GetInner())->GetObjectPropertyValue(element));
 }
 bool rm_array_f32_read_impl(std::uint64_t handle, const char* property_path, float* values, std::size_t* in_out_len) {
-    if (!values || !in_out_len || *in_out_len > 32) return false;
+    constexpr std::size_t max_float_elements = 512;
+    if (!values || !in_out_len || *in_out_len > max_float_elements) return false;
     PropertyRef ref{};
     if (!resolve_property(resolve(handle), property_path, ref) || !ref.property->IsA<FArrayProperty>()) return false;
     auto* property = static_cast<FArrayProperty*>(ref.property);
     if (!property->GetInner()->IsA<FFloatProperty>()) return false;
     auto* array = static_cast<FScriptArray*>(ref.address);
     const auto count = static_cast<std::size_t>(array->Num());
-    if (count > 32 || *in_out_len < count) return false;
+    if (count > max_float_elements || *in_out_len < count) return false;
+    if (!count) { *in_out_len = 0; return true; }
     auto* data = static_cast<float*>(array->GetData());
     std::memcpy(values, data, count * sizeof(float));
     *in_out_len = count;
     return true;
 }
 bool rm_array_f32_write_impl(std::uint64_t handle, const char* property_path, const float* values, std::size_t len) {
-    if (!values || len > 32) return false;
+    if (!values || len > 512) return false;
     PropertyRef ref{};
     if (!resolve_property(resolve(handle), property_path, ref) || !ref.property->IsA<FArrayProperty>()) return false;
     auto* property = static_cast<FArrayProperty*>(ref.property);
     if (!property->GetInner()->IsA<FFloatProperty>()) return false;
     auto* array = static_cast<FScriptArray*>(ref.address);
     if (len != static_cast<std::size_t>(array->Num())) return false;
+    if (!len) return true;
     std::memcpy(array->GetData(), values, len * sizeof(float));
     return true;
 }
@@ -1048,13 +1111,20 @@ void rm_log_impl(const char* message) {
     RC::Output::send(STR("[RunwayMP] {}\n"), wide(message));
 }
 
-bool rm_hook_impl(const char* class_name, const char* function_name) {
-    const auto class_wide = wide(class_name);
+bool rm_hook_impl(const char* class_name, const char* function_name, bool wake_after) {
+    const auto class_path = wide(class_name);
         const auto function_wide = wide(function_name);
-        if (class_wide.empty() || function_wide.empty()) return false;
-        UObject* object = UObjectGlobals::FindFirstOf(class_wide);
-        if (!safe_object(object)) return false;
-        UFunction* function = object->GetFunctionByNameInChain(function_wide.c_str());
+        if (class_path.empty() || function_wide.empty()) return false;
+        auto* object = UObjectGlobals::FindObject(nullptr, nullptr, class_path.c_str());
+        if (!safe_object(object) || !object->IsA<UClass>()) return false;
+        const FName function_key{function_wide.c_str()};
+        UFunction* function = nullptr;
+        for (auto* candidate : static_cast<UClass*>(object)->ForEachFunction()) {
+            if (candidate->GetNamePrivate().Equals(function_key)) {
+                function = candidate;
+                break;
+            }
+        }
         if (!function) return false;
         std::scoped_lock lock(g_hook_lock);
         const auto existing = std::find_if(g_function_hooks.begin(), g_function_hooks.end(), [function](const HookEntry& entry) {
@@ -1073,6 +1143,7 @@ bool rm_hook_impl(const char* class_name, const char* function_name) {
         if (entry.function.Get() != function) return false;
         entry.function_address = reinterpret_cast<std::uintptr_t>(function);
         entry.original = original;
+        entry.wake_after = wake_after;
         g_function_hooks.push_back(entry);
         function->SetFuncPtr(&hook_dispatch);
     return true;
@@ -1110,6 +1181,10 @@ extern "C" std::uint64_t rm_find_first(const char* n) {
 extern "C" std::uint64_t rm_find(const char* n) {
     if (!on_game_thread()) return 0;
     __try { return rm_find_impl(n); } __except (EXCEPTION_EXECUTE_HANDLER) { fault_once(); return 0; }
+}
+extern "C" std::uint64_t rm_load_asset(const char* path) {
+    if (!on_game_thread()) return 0;
+    __try { return rm_load_asset_impl(path); } __except (EXCEPTION_EXECUTE_HANDLER) { fault_once(); return 0; }
 }
 extern "C" bool rm_valid(std::uint64_t h) {
     if (!on_game_thread()) return false;
@@ -1201,9 +1276,9 @@ extern "C" bool rm_export_text(std::uint64_t h, const char* p, char* t, std::siz
 extern "C" void rm_log(const char* m) {
     __try { rm_log_impl(m); } __except (EXCEPTION_EXECUTE_HANDLER) { fault_once(); }
 }
-extern "C" bool rm_hook(const char* c, const char* f) {
+extern "C" bool rm_hook(const char* c, const char* f, bool wake_after) {
     if (!on_game_thread()) return false;
-    __try { return rm_hook_impl(c, f); } __except (EXCEPTION_EXECUTE_HANDLER) { fault_once(); return false; }
+    __try { return rm_hook_impl(c, f, wake_after); } __except (EXCEPTION_EXECUTE_HANDLER) { fault_once(); return false; }
 }
 extern "C" void rm_unhook_all() {
     if (!on_game_thread()) return;

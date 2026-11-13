@@ -86,6 +86,51 @@ fn interpolates() {
     assert!((got.position[0] - 150.).abs() < 0.01);
     assert!((got.rotation[1] - 180.).abs() < 0.01);
 }
+
+#[test]
+fn spectator_camera_uses_the_car_timeline_across_world_origin_changes() {
+    use crate::protocol::{CameraPose, Rot, Vec3};
+    let mut motion = RemoteMotion::default();
+    let mut packet = PlayerPacket {
+        origin_x: 1_000_000,
+        spawn_generation: 1,
+        camera: Some(CameraPose {
+            location: Vec3 {
+                x: -800.0,
+                y: 0.0,
+                z: 150.0,
+            },
+            rotation: Rot {
+                pitch: -8.0,
+                yaw: 179.0,
+                roll: 0.0,
+            },
+            fov: 90.0,
+        }),
+        ..Default::default()
+    };
+    motion.push(&packet, 1.0);
+    packet.origin_x += 100;
+    packet.camera.as_mut().unwrap().rotation.yaw = -179.0;
+    packet.camera.as_mut().unwrap().fov = 110.0;
+    motion.push(&packet, 1.1);
+    let middle = motion.sample(1.15);
+    assert!((middle.position[0] - 1_000_050.0).abs() < 0.01);
+    let camera = middle.camera.unwrap();
+    assert!((camera.position[0] - 999_250.0).abs() < 0.01);
+    assert!((camera.rotation[1] - 180.0).abs() < 0.01);
+    assert!((camera.fov - 100.0).abs() < 0.01);
+
+    packet.camera.as_mut().unwrap().rotation.yaw = 0.0;
+    motion.push(&packet, 1.2);
+    assert_eq!(motion.sample(1.25).camera.unwrap().rotation[1], -179.0);
+    assert_eq!(motion.sample(1.31).camera.unwrap().rotation[1], 0.0);
+
+    packet.spawn_generation += 1;
+    packet.camera = None;
+    motion.push(&packet, 1.3);
+    assert!(motion.sample(1.3).camera.is_none());
+}
 #[test]
 fn animation_origin_rebase_and_discontinuities_follow_body_history() {
     let mut motion = RemoteMotion::default();

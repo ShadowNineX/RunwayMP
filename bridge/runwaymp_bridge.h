@@ -49,6 +49,7 @@ static_assert(sizeof(RmOutput) == 32 && offsetof(RmOutput, value) == 8 &&
 
 std::uint64_t rm_find_first(const char* class_name);
 std::uint64_t rm_find(const char* object_name);
+std::uint64_t rm_load_asset(const char* object_path);
 bool rm_valid(std::uint64_t handle);
 void rm_release(std::uint64_t handle);
 bool rm_read(std::uint64_t handle, const char* property_path, RmValue* out, char* text, std::size_t cap);
@@ -75,7 +76,7 @@ bool rm_array_f32_read(std::uint64_t handle, const char* property_path, float* v
 bool rm_array_f32_write(std::uint64_t handle, const char* property_path, const float* values, std::size_t len);
 bool rm_export_text(std::uint64_t handle, const char* property_path, char* text, std::size_t cap);
 void rm_log(const char* message);
-bool rm_hook(const char* class_name, const char* function_name);
+bool rm_hook(const char* class_path, const char* function_name, bool wake_after);
 void rm_unhook_all();
 
 }

@@ -103,6 +103,19 @@ fn main() {
         .collect();
     sources.sort();
     assert!(!sources.is_empty(), "UE4SS ABI bridge source is missing.");
+    if env::var_os("CARGO_FEATURE_DEV_TOOLS").is_some() {
+        native.define("RUNWAYMP_DEV_TOOLS", None);
+        let imgui = root.join("build/ue4ss-headers/imgui-81160fee56027226bc80b48e196d0332f5541a8c");
+        sources.extend(
+            [
+                "imgui.cpp",
+                "imgui_draw.cpp",
+                "imgui_tables.cpp",
+                "imgui_widgets.cpp",
+            ]
+            .map(|name| imgui.join(name)),
+        );
+    }
     native.files(sources).compile("runwaymp_ue4ss_bridge");
     println!("cargo:rustc-link-search=native={}", library_dir.display());
     println!("cargo:rustc-link-lib=UE4SS");

@@ -6,18 +6,57 @@
 
 use crate::unreal::{Arg, Object, Value, find, find_first, hook, new_object};
 
-use super::native_menu::Row;
+use super::native_menu::{MapTile, Row};
 use super::{Action, NativeMenu, banner_label};
 
 const DISCOVERY_PERIOD: u64 = 45;
 const HIDDEN: u32 = 2;
 const SELF_HIT_TEST_INVISIBLE: u32 = 4;
-// Logical UMG units: Neodash's DPI curve maps a 640x360 window to 1920x1080.
+// Author in Neodash's 1920x1080 UMG space and use its live ShortestSide
+// viewport scale. The ScaleBox fits the panel when the aspect ratio is tight.
 const PANEL_WIDTH: f32 = 1704.0;
 const PANEL_HEIGHT: f32 = 960.0;
+// Three native font lines plus padding fit even when a reset message wraps
+// earlier than the normal race status.
+const COMPACT_PANEL_HEIGHT: f32 = 206.0;
+const COMPACT_STATUS_MAX_CHARS: usize = 104;
+const STOPWATCH_PANEL_SIZE: [f32; 2] = [290.0, 106.0];
 const ACTION_WIDTH: f32 = 540.0;
 const ACTION_HEIGHT: f32 = 100.0;
 const DETAIL_WIDTH: f32 = 1068.0;
+const COLUMN_HEIGHT: f32 = 672.0;
+const MAP_GRID_COLUMNS: usize = 3;
+const MAP_GRID_ROWS: usize = 2;
+const MAP_TILE_HEIGHT: f32 = 84.0;
+const MAP_THUMBNAIL_HEIGHT: f32 = 116.0;
+const CAMPAIGN_THUMBNAIL_ASPECT: f32 = 250.0 / 140.0;
+const MAP_GRID_GAP: f32 = 8.0;
+const MAP_CONTROLS_HEIGHT: f32 = 72.0;
+const MAX_RENDER_RETRY_EXPONENT: u8 = 3;
+const CAMPAIGN_THUMBNAIL_LIBRARY: &str = "/Script/Runway.Default__ScreenshotManagerLib";
+const CAMPAIGN_THUMBNAIL_FUNCTION: &str = "LoadThumbnail";
+const CAMPAIGN_THUMBNAIL_ARGUMENT: &str = "filenamePath";
+const BUTTON_CLASS: &str = "/Game/GUI/customButton.customButton_C";
+const MENU_FONT: &str = "/Game/GUI/fonts/Jura-VariableFont_wght_Font.Jura-VariableFont_wght_Font";
+
+fn campaign_thumbnail_path(content: &str, native_id: &str) -> Option<String> {
+    let content = content.trim_end_matches(['/', '\\']);
+    if content.is_empty() || crate::game::campaign::entry(native_id).is_none() {
+        return None;
+    }
+    Some(format!("{content}/external/thumbnails/{native_id}.png"))
+}
+
+fn map_grid_coordinates(index: usize) -> (i32, i32) {
+    (
+        (index / MAP_GRID_COLUMNS) as i32,
+        (index % MAP_GRID_COLUMNS) as i32,
+    )
+}
+
+fn render_retry_delay(failures: u8) -> u64 {
+    DISCOVERY_PERIOD * (1_u64 << failures.min(MAX_RENDER_RETRY_EXPONENT))
+}
 
 fn needs_game_only_without_native_snapshot(
     has_native_snapshot: bool,
@@ -66,11 +105,7 @@ fn shifted_menu_translation(original: [f32; 2], banner_height: f32) -> Option<[f
     Some([original[0], original[1] - (banner_height - 100.0)])
 }
 
-fn panel_viewport_size(viewport: Option<[f32; 2]>, scale: Option<f32>, compact: bool) -> [f32; 2] {
-    let mut available: [f32; 2] = [
-        if compact { 1000.0 } else { PANEL_WIDTH },
-        if compact { 112.0 } else { PANEL_HEIGHT },
-    ];
+fn panel_viewport_size(viewport: Option<[f32; 2]>, scale: Option<f32>, base: [f32; 2]) -> [f32; 2] {
     match (viewport, scale) {
         (Some([width, height]), Some(scale))
             if width.is_finite()
@@ -80,12 +115,24 @@ fn panel_viewport_size(viewport: Option<[f32; 2]>, scale: Option<f32>, compact: 
                 && width > 0.0
                 && height > 0.0 =>
         {
-            available[0] = available[0].min((width / scale - 96.0).max(1.0));
-            available[1] = available[1].min((height / scale - 96.0).max(1.0));
+            let fit = ((width / scale - 96.0) / base[0])
+                .min((height / scale - 96.0) / base[1])
+                .clamp(0.01, 1.0);
+            base.map(|dimension| dimension * fit)
         }
-        _ => {}
+        _ => base,
     }
-    available
+}
+
+fn panel_size(menu: &NativeMenu) -> [f32; 2] {
+    if menu.view().screen != super::Screen::Racing {
+        return [PANEL_WIDTH, PANEL_HEIGHT];
+    }
+    if menu.view().stopwatch_only {
+        STOPWATCH_PANEL_SIZE
+    } else {
+        [1000.0, COMPACT_PANEL_HEIGHT]
+    }
 }
 
 #[derive(Default)]
@@ -99,6 +146,9 @@ pub struct NativeMenuRenderer {
     owner: Object,
     main_button: Object,
     panel: Object,
+    status_label: Object,
+    displayed_status: String,
+    panel_size: [f32; 2],
     code_entry: Object,
     focus_target: Object,
     navigation_targets: Vec<Object>,
@@ -106,6 +156,11 @@ pub struct NativeMenuRenderer {
     native_enabled: Option<bool>,
     native_cursor_visible: Option<bool>,
     overlay_controls_input: bool,
+    render_retry_after: u64,
+    render_failures: u8,
+    menu_was_open: bool,
+    panel_hidden_for_pause: bool,
+    button_hook_ready: bool,
     diagnostic_stage: Option<&'static str>,
     discovery_snapshot: Option<String>,
 }
@@ -117,33 +172,94 @@ impl NativeMenuRenderer {
 
     /// Run once per game tick.  This is deliberately the only method that
     /// discovers or mutates UObjects.
-    pub fn update(&mut self, menu: &mut NativeMenu) {
+    pub fn update(&mut self, menu: &mut NativeMenu, native_pause_open: bool) {
         self.tick = self.tick.wrapping_add(1);
+        let in_game = matches!(
+            menu.view().screen,
+            super::Screen::Racing | super::Screen::Results
+        );
         if self.tick == 1 || self.tick.is_multiple_of(DISCOVERY_PERIOD) {
-            self.discover(menu);
+            if menu.view().open && in_game {
+                if !self.owner.valid() {
+                    self.owner = find_first("PC_MainMenu_C");
+                }
+            } else {
+                self.discover(menu);
+                self.inject_main_button(menu);
+            }
         }
-        self.inject_main_button(menu);
         if !menu.view().open {
-            self.clear_panel(menu);
+            if !self.panel.is_null() {
+                self.clear_panel(menu);
+            }
+            self.show_native_menu();
+            self.render_retry_after = 0;
+            self.render_failures = 0;
+            self.menu_was_open = false;
+            return;
+        }
+        if menu.view().screen == super::Screen::Racing && menu.status_text().is_empty() {
+            if !self.panel.is_null() {
+                self.clear_panel(menu);
+            }
+            if self.overlay_controls_input && !native_pause_open {
+                self.set_game_only();
+                self.overlay_controls_input = false;
+            }
+            return;
+        }
+        if native_pause_open {
+            if !self.panel_hidden_for_pause {
+                self.panel_hidden_for_pause = self
+                    .panel
+                    .invoke_single("SetVisibility", Value::U32(HIDDEN));
+                self.overlay_controls_input = false;
+            }
+            return;
+        }
+        if std::mem::take(&mut self.panel_hidden_for_pause) && self.panel.valid() {
+            let compact = menu.view().screen == super::Screen::Racing;
+            let visibility = if compact { SELF_HIT_TEST_INVISIBLE } else { 0 };
+            let _ = self
+                .panel
+                .invoke_single("SetVisibility", Value::U32(visibility));
+            if !compact && !menu.is_dirty() {
+                self.focus_panel();
+            }
+        }
+        if !self.menu_was_open {
+            // A real close/reopen is user intent, so it resets bounded retry
+            // backoff. A renderer fault itself never queues that close.
+            self.render_retry_after = 0;
+            self.render_failures = 0;
+            self.menu_was_open = true;
+        }
+        if self.tick < self.render_retry_after {
             self.show_native_menu();
             return;
         }
-        self.hide_native_menu();
-        if menu.is_dirty() || !self.panel.valid() {
+        if !in_game {
+            self.hide_native_menu();
+        }
+        let size = panel_size(menu);
+        if menu.is_dirty() || !self.panel.valid() || size != self.panel_size {
             if !self.render(menu) {
                 self.clear_panel(menu);
                 self.show_native_menu();
-                menu.close();
-                self.diagnostic("Multiplayer panel construction failed; restored native input.");
+                self.render_failures = self.render_failures.saturating_add(1);
+                self.render_retry_after = self
+                    .tick
+                    .saturating_add(render_retry_delay(self.render_failures));
+                self.diagnostic("Multiplayer panel construction failed; restored native input without leaving multiplayer.");
                 return;
             }
+            self.render_failures = 0;
+            self.render_retry_after = 0;
             menu.clear_dirty();
         }
+        self.update_status_label(menu);
         if self.tick.is_multiple_of(DISCOVERY_PERIOD) && self.panel.valid() {
-            self.set_panel_viewport(
-                self.panel,
-                menu.view().screen == super::Screen::Racing && !menu.view().race_menu_open,
-            );
+            self.set_panel_viewport(self.panel, size);
         }
     }
 
@@ -180,16 +296,13 @@ impl NativeMenuRenderer {
     }
 
     fn discover(&mut self, native: &mut NativeMenu) {
-        // These hooks are optional accelerators for cooked button delegates.
-        // ProcessEvent delivery remains the fallback.  `NativeMenu` dedupes a
-        // physical click when both paths fire in the same game-thread turn.
-        let _ = hook(
-            "customButton_C",
-            "BndEvt__customButton_Button_165_K2Node_ComponentBoundEvent_1_OnButtonPressedEvent__DelegateSignature",
-        );
         let hud = find_first("HUD_MainMenu_C");
         let active = hud.get_object("activeMenuWidget");
-        let direct = find_first("mainMenuWidget_C");
+        let direct = if self.is_main_menu(active, true) {
+            Object::default()
+        } else {
+            find_first("mainMenuWidget_C")
+        };
         let snapshot = format!(
             "Menu discovery: HUD={}, active={} layout={} settings={} viewport={:?}; direct={} layout={} settings={} viewport={:?}.",
             hud.valid(),
@@ -233,6 +346,13 @@ impl NativeMenuRenderer {
                 self.owner = owner;
             }
             return;
+        }
+        if !self.button_hook_ready || !self.template_class.valid() {
+            self.button_hook_ready = hook(
+                BUTTON_CLASS,
+                "BndEvt__customButton_Button_165_K2Node_ComponentBoundEvent_1_OnButtonPressedEvent__DelegateSignature",
+                false,
+            );
         }
         if candidate == self.menu {
             // The menu instance may survive a travel/controller transition.
@@ -298,7 +418,6 @@ impl NativeMenuRenderer {
             return;
         }
         if !self.menu.valid() {
-            self.diagnostic("Waiting for main-menu widget.");
             return;
         }
         if !self.template_class.valid() {
@@ -452,12 +571,7 @@ impl NativeMenuRenderer {
         self.clear_panel(menu);
         self.focus_target = Object::default();
         self.navigation_targets.clear();
-        let context = if self.menu.valid() {
-            self.menu
-        } else {
-            self.owner
-        };
-        let host = self.create_template_widget(context);
+        let host = self.create_template_widget(self.owner);
         // Keep the pending host reachable for uniform cleanup on any failed
         // reflected call. update() removes it and restores native input.
         self.panel = host;
@@ -476,6 +590,7 @@ impl NativeMenuRenderer {
             return false;
         }
         let layout = menu.layout();
+        let size = panel_size(menu);
         let _ = background.invoke(
             "SetBrushColor",
             &[Arg::color("InBrushColor", [0.012, 0.035, 0.070, 0.97])],
@@ -487,8 +602,8 @@ impl NativeMenuRenderer {
         if !self.attach(background, layout_root, "SetContent").valid() {
             return false;
         }
-        self.add_text(tree, layout_root, &layout.title, 56.0, PANEL_WIDTH - 64.0);
         if !layout.compact_hud {
+            self.add_text(tree, layout_root, &layout.title, 56.0, PANEL_WIDTH - 64.0);
             self.add_text(
                 tree,
                 layout_root,
@@ -499,7 +614,7 @@ impl NativeMenuRenderer {
         }
         if layout.compact_hud {
             for row in layout.details {
-                if !self.add_row(menu, tree, layout_root, row, 936.0) {
+                if !self.add_row(menu, tree, layout_root, row, size[0] - 64.0) {
                     return false;
                 }
             }
@@ -532,7 +647,7 @@ impl NativeMenuRenderer {
             );
             let columns_slot = self.attach(
                 layout_root,
-                self.sized(tree, columns, 0.0, 632.0),
+                self.sized(tree, columns, 0.0, COLUMN_HEIGHT),
                 "AddChildToVerticalBox",
             );
             self.set_slot_padding(columns_slot, [0.0, 24.0, 0.0, 16.0]);
@@ -550,7 +665,7 @@ impl NativeMenuRenderer {
                 }
             }
             if let Some(row) = layout.footer
-                && !self.add_row(menu, tree, layout_root, row, ACTION_WIDTH)
+                && !self.add_panel_footer(menu, tree, layout_root, row)
             {
                 return false;
             }
@@ -563,20 +678,7 @@ impl NativeMenuRenderer {
         );
         let scale_slot = self.attach(
             scale,
-            self.sized(
-                tree,
-                background,
-                if layout.compact_hud {
-                    1000.0
-                } else {
-                    PANEL_WIDTH
-                },
-                if layout.compact_hud {
-                    112.0
-                } else {
-                    PANEL_HEIGHT
-                },
-            ),
+            self.sized(tree, background, size[0], size[1]),
             "SetContent",
         );
         let retainer = host.get_object("RetainerBox_1");
@@ -603,7 +705,8 @@ impl NativeMenuRenderer {
         {
             return false;
         }
-        self.set_panel_viewport(host, layout.compact_hud);
+        self.set_panel_viewport(host, size);
+        self.panel_size = size;
         self.panel = host;
         if layout.compact_hud {
             self.set_game_only();
@@ -612,16 +715,20 @@ impl NativeMenuRenderer {
             if !self.configure_navigation() {
                 return false;
             }
-            let focus = if self.focus_target.valid() {
-                self.focus_target
-            } else {
-                host
-            };
-            let _ = focus.invoke("SetKeyboardFocus", &[]);
-            self.set_game_and_ui(focus, true);
-            self.overlay_controls_input = true;
+            self.focus_panel();
         }
         true
+    }
+
+    fn focus_panel(&mut self) {
+        let focus = if self.focus_target.valid() {
+            self.focus_target
+        } else {
+            self.panel
+        };
+        let _ = focus.invoke("SetKeyboardFocus", &[]);
+        self.set_game_and_ui(focus, true);
+        self.overlay_controls_input = true;
     }
 
     fn add_row(
@@ -639,6 +746,43 @@ impl NativeMenuRenderer {
                 if !slot.valid() {
                     return false;
                 }
+            }
+            Row::Player(value) => {
+                let text = self.text_widget(tree, &banner_label(&value, 120), 26.0, width);
+                let _ = text.set("WrapTextAt", Value::F32(0.0));
+                if !text.invoke("SetAutoWrapText", &[Arg::bool("InAutoTextWrap", false)]) {
+                    return false;
+                }
+                let scale = self.widget(tree, "/Script/UMG.ScaleBox");
+                if !scale.invoke("SetStretch", &[Arg::new("InStretch", Value::U32(2))])
+                    || !scale.invoke(
+                        "SetStretchDirection",
+                        &[Arg::new("InStretchDirection", Value::U32(1))],
+                    )
+                    || !self.attach(scale, text, "SetContent").valid()
+                {
+                    return false;
+                }
+                let slot = self.attach(
+                    parent,
+                    self.sized(tree, scale, width, 42.0),
+                    "AddChildToVerticalBox",
+                );
+                self.set_slot_padding(slot, [0.0, 0.0, 0.0, 4.0]);
+                if !slot.valid() {
+                    return false;
+                }
+            }
+            Row::Status => {
+                let status = self.status_banner(menu);
+                let label = self.text_widget(tree, &status, 36.0, width);
+                let slot = self.attach(parent, label, "AddChildToVerticalBox");
+                self.set_slot_padding(slot, [0.0, 0.0, 0.0, 12.0]);
+                if !slot.valid() {
+                    return false;
+                }
+                self.status_label = label;
+                self.displayed_status = status;
             }
             Row::Heading(value) => {
                 let slot = self.add_text(tree, parent, &value, 38.0, width);
@@ -683,23 +827,8 @@ impl NativeMenuRenderer {
                 action,
                 enabled,
             } => {
-                // Reuse the cooked customButton_C template. It already owns
-                // the Blueprint pressed delegate that the bridge can hook;
-                // raw UButton objects have no delegate-binding ABI here.
-                let button = self.create_template_widget(self.menu);
-                // Only the inner native button is a navigation target. The
-                // cooked UserWidget otherwise contributes a second focus stop.
-                if !button.set("bIsFocusable", Value::Bool(false)) {
-                    return false;
-                }
-                let _ = button.set("buttonText", Value::Text(banner_label(&label, 80)));
-                if !self.style_action_button(tree, button, &banner_label(&label, 80)) {
-                    self.diagnostic("Multiplayer action layout could not be constructed.");
-                    self.remove(button);
-                    return false;
-                }
-                if !button.invoke("SetIsEnabled", &[Arg::bool("bInIsEnabled", enabled)]) {
-                    self.remove(button);
+                let button = self.create_action_button(menu, tree, &label, action, enabled);
+                if !button.valid() {
                     return false;
                 }
                 let slot = self.attach(
@@ -715,21 +844,349 @@ impl NativeMenuRenderer {
                     "SetHorizontalAlignment",
                     &[Arg::new("InHorizontalAlignment", Value::U32(1))],
                 );
-                let input = button.get_object("Button_165");
-                if !input.invoke("SetIsEnabled", &[Arg::bool("bInIsEnabled", enabled)]) {
-                    return false;
-                }
-                menu.bind_button(button.0, action.clone(), enabled);
-                menu.bind_button(input.0, action, enabled);
-                if enabled && input.valid() {
-                    self.add_navigation_target(input);
-                }
+            }
+            Row::MapGrid(tiles) => return self.add_map_grid(menu, tree, parent, tiles, width),
+            Row::MapPickerControls {
+                page,
+                pages,
+                random,
+            } => {
+                return self.add_map_picker_controls(menu, tree, parent, page, pages, random);
             }
         }
         true
     }
 
+    fn add_panel_footer(
+        &mut self,
+        menu: &mut NativeMenu,
+        tree: Object,
+        parent: Object,
+        action: Row,
+    ) -> bool {
+        let footer = self.widget(tree, "/Script/UMG.HorizontalBox");
+        let actions = self.widget(tree, "/Script/UMG.VerticalBox");
+        if !self.add_row(menu, tree, actions, action, ACTION_WIDTH) {
+            return false;
+        }
+        let action_slot = self.attach(footer, actions, "AddChildToHorizontalBox");
+        self.set_slot_padding(action_slot, [0.0, 0.0, 32.0, 0.0]);
+        let status = self.status_banner(menu);
+        let label = self.text_widget(tree, &status, 26.0, DETAIL_WIDTH - 16.0);
+        let fit = self.widget(tree, "/Script/UMG.ScaleBox");
+        // Keep the wrap width in authored units during a live viewport resize.
+        // Auto wrap depends on Slate's previous allotted width until prepass.
+        if !label.invoke("SetAutoWrapText", &[Arg::bool("InAutoTextWrap", false)])
+            || !fit.invoke("SetStretch", &[Arg::int("InStretch", 2)])
+            || !fit.invoke("SetStretchDirection", &[Arg::int("InStretchDirection", 1)])
+        {
+            return false;
+        }
+        let label_slot = self.attach(
+            fit,
+            self.sized(tree, label, DETAIL_WIDTH - 16.0, 0.0),
+            "SetContent",
+        );
+        let _ = label_slot.invoke(
+            "SetHorizontalAlignment",
+            &[Arg::int("InHorizontalAlignment", 1)],
+        );
+        let status_slot = self.attach(
+            footer,
+            self.sized(tree, fit, DETAIL_WIDTH, ACTION_HEIGHT - 12.0),
+            "AddChildToHorizontalBox",
+        );
+        self.status_label = label;
+        self.displayed_status = status;
+        label_slot.valid()
+            && action_slot.valid()
+            && status_slot.valid()
+            && self.attach(parent, footer, "AddChildToVerticalBox").valid()
+    }
+
+    fn add_map_picker_controls(
+        &mut self,
+        menu: &mut NativeMenu,
+        tree: Object,
+        parent: Object,
+        page: usize,
+        pages: usize,
+        random: Option<bool>,
+    ) -> bool {
+        use super::ActionKind;
+        let controls = self.widget(tree, "/Script/UMG.HorizontalBox");
+        let mut buttons = Vec::with_capacity(3);
+        if let Some(enabled) = random {
+            buttons.push(("Random map", ActionKind::RandomMap, enabled, 288.0));
+        }
+        if pages > 1 {
+            buttons.push(("Previous", ActionKind::PreviousPage, page > 1, 225.0));
+            buttons.push(("Next", ActionKind::NextPage, page < pages, 195.0));
+        }
+        for (label, action, enabled, width) in buttons {
+            let button = self.create_action_button(menu, tree, label, Action::new(action), enabled);
+            let slot = self.attach(
+                controls,
+                self.sized(tree, button, width, MAP_CONTROLS_HEIGHT),
+                "AddChildToHorizontalBox",
+            );
+            if !slot.valid() {
+                return false;
+            }
+            self.set_slot_padding(slot, [0.0, 0.0, 14.0, 0.0]);
+        }
+        if pages > 1 {
+            let label = self.text_widget(tree, &format!("{page}/{pages}"), 31.0, 130.0);
+            let _ = label.set("WrapTextAt", Value::F32(0.0));
+            if !label.invoke("SetAutoWrapText", &[Arg::bool("InAutoTextWrap", false)]) {
+                return false;
+            }
+            let slot = self.attach(
+                controls,
+                self.sized(tree, label, 130.0, 0.0),
+                "AddChildToHorizontalBox",
+            );
+            let _ = slot.invoke(
+                "SetVerticalAlignment",
+                &[Arg::int("InVerticalAlignment", 2)],
+            );
+            if !slot.valid() {
+                return false;
+            }
+        }
+        let slot = self.attach(parent, controls, "AddChildToVerticalBox");
+        self.set_slot_padding(slot, [0.0, 0.0, 0.0, 14.0]);
+        slot.valid()
+    }
+
+    /// Builds exactly the same cooked `customButton_C` action used by the
+    /// vertical menu. This preserves its Blueprint delegate, bindings, and
+    /// focus lifecycle when the button is placed in a UniformGridPanel.
+    fn create_action_button(
+        &mut self,
+        menu: &mut NativeMenu,
+        tree: Object,
+        label: &str,
+        action: Action,
+        enabled: bool,
+    ) -> Object {
+        let button = self.create_template_widget(self.owner);
+        if !button.set("bIsFocusable", Value::Bool(false)) {
+            return Object::default();
+        }
+        let label = banner_label(label, 80);
+        let _ = button.set("buttonText", Value::Text(label.clone()));
+        if !self.style_action_button(tree, button, &label)
+            || !button.invoke("SetIsEnabled", &[Arg::bool("bInIsEnabled", enabled)])
+        {
+            self.diagnostic("Multiplayer action layout could not be constructed.");
+            self.remove(button);
+            return Object::default();
+        }
+        let input = button.get_object("Button_165");
+        if !input.invoke("SetIsEnabled", &[Arg::bool("bInIsEnabled", enabled)]) {
+            self.remove(button);
+            return Object::default();
+        }
+        menu.bind_button(button.0, action.clone(), enabled);
+        menu.bind_button(input.0, action, enabled);
+        if enabled && input.valid() {
+            self.add_navigation_target(input);
+        }
+        button
+    }
+
+    fn add_map_grid(
+        &mut self,
+        menu: &mut NativeMenu,
+        tree: Object,
+        parent: Object,
+        tiles: Vec<MapTile>,
+        width: f32,
+    ) -> bool {
+        if tiles.is_empty() || tiles.len() > MAP_GRID_COLUMNS * MAP_GRID_ROWS {
+            return false;
+        }
+        let grid = self.widget(tree, "/Script/UMG.UniformGridPanel");
+        if !grid.valid()
+            || !grid.invoke(
+                "SetSlotPadding",
+                &[Arg::margin(
+                    "InSlotPadding",
+                    [MAP_GRID_GAP, MAP_GRID_GAP, MAP_GRID_GAP, MAP_GRID_GAP],
+                )],
+            )
+        {
+            return false;
+        }
+        let tile_width = width / MAP_GRID_COLUMNS as f32 - MAP_GRID_GAP * 2.0;
+        // UniformGridPanel sizes each row from its desired slot height. Reserve
+        // the image space before populating the cells so a valid thumbnail can
+        // never be clipped by the old title-only row height.
+        let tile_height = MAP_TILE_HEIGHT
+            + if tiles.iter().any(|tile| tile.thumbnail_id.is_some()) {
+                MAP_THUMBNAIL_HEIGHT + 4.0
+            } else {
+                0.0
+            };
+        if !grid.invoke(
+            "SetMinDesiredSlotWidth",
+            &[Arg::float("InMinDesiredSlotWidth", tile_width)],
+        ) || !grid.invoke(
+            "SetMinDesiredSlotHeight",
+            &[Arg::float("InMinDesiredSlotHeight", tile_height)],
+        ) {
+            return false;
+        }
+        let rows = tiles.len().div_ceil(MAP_GRID_COLUMNS);
+        for (index, tile) in tiles.into_iter().enumerate() {
+            let content = self.create_map_tile(menu, tree, tile, tile_width);
+            if !content.valid() {
+                self.remove(grid);
+                return false;
+            }
+            let slot = grid
+                .call(
+                    "AddChildToUniformGrid",
+                    &[
+                        Arg::object("Content", content),
+                        Arg::int("InRow", map_grid_coordinates(index).0),
+                        Arg::int("InColumn", map_grid_coordinates(index).1),
+                    ],
+                    "ReturnValue",
+                )
+                .and_then(|value| value.object())
+                .unwrap_or_default();
+            if !slot.valid() {
+                self.remove(grid);
+                return false;
+            }
+            let _ = slot.invoke(
+                "SetHorizontalAlignment",
+                &[Arg::int("InHorizontalAlignment", 2)],
+            );
+            let _ = slot.invoke(
+                "SetVerticalAlignment",
+                &[Arg::int("InVerticalAlignment", 2)],
+            );
+        }
+        let height = rows as f32 * (tile_height + MAP_GRID_GAP * 2.0);
+        let slot = self.attach(
+            parent,
+            self.sized(tree, grid, width, height),
+            "AddChildToVerticalBox",
+        );
+        self.set_slot_padding(slot, [0.0, 0.0, 0.0, 12.0]);
+        slot.valid()
+    }
+
+    fn create_map_tile(
+        &mut self,
+        menu: &mut NativeMenu,
+        tree: Object,
+        tile: MapTile,
+        width: f32,
+    ) -> Object {
+        let column = self.widget(tree, "/Script/UMG.VerticalBox");
+        if !column.valid() {
+            return Object::default();
+        }
+        let has_thumbnail = tile
+            .thumbnail_id
+            .as_deref()
+            .and_then(|id| self.load_campaign_thumbnail(id))
+            .is_some_and(|texture| self.add_map_thumbnail(tree, column, texture, width));
+        let button = self.create_action_button(menu, tree, &tile.label, tile.action, tile.enabled);
+        if !button.valid() {
+            self.remove(column);
+            return Object::default();
+        }
+        let slot = self.attach(
+            column,
+            self.sized(tree, button, width, MAP_TILE_HEIGHT),
+            "AddChildToVerticalBox",
+        );
+        self.set_slot_padding(slot, [0.0, if has_thumbnail { 4.0 } else { 0.0 }, 0.0, 0.0]);
+        if !slot.valid() {
+            self.remove(column);
+            return Object::default();
+        }
+        self.sized(
+            tree,
+            column,
+            width,
+            MAP_TILE_HEIGHT
+                + if has_thumbnail {
+                    MAP_THUMBNAIL_HEIGHT + 4.0
+                } else {
+                    0.0
+                },
+        )
+    }
+
+    fn load_campaign_thumbnail(&self, native_id: &str) -> Option<Object> {
+        // The cooked campaign widget builds this exact project-relative PNG
+        // path before handing it to the native screenshot library.
+        let content = find("/Script/Engine.Default__KismetSystemLibrary").call(
+            "GetProjectContentDirectory",
+            &[],
+            "ReturnValue",
+        )?;
+        let path = campaign_thumbnail_path(content.string()?, native_id)?;
+        find(CAMPAIGN_THUMBNAIL_LIBRARY)
+            .call(
+                CAMPAIGN_THUMBNAIL_FUNCTION,
+                &[Arg::string(CAMPAIGN_THUMBNAIL_ARGUMENT, path)],
+                "ReturnValue",
+            )
+            .and_then(|value| value.object())
+            .filter(|texture| texture.valid())
+    }
+
+    fn add_map_thumbnail(&self, tree: Object, parent: Object, texture: Object, width: f32) -> bool {
+        let image = self.widget(tree, "/Script/UMG.Image");
+        if !image.valid()
+            || !image.invoke(
+                "SetBrushFromTexture",
+                &[
+                    Arg::object("Texture", texture),
+                    Arg::bool("bMatchSize", false),
+                ],
+            )
+            || !image.invoke(
+                "SetVisibility",
+                &[Arg::new(
+                    "InVisibility",
+                    Value::U32(SELF_HIT_TEST_INVISIBLE),
+                )],
+            )
+        {
+            return false;
+        }
+        let image_width = width.min(MAP_THUMBNAIL_HEIGHT * CAMPAIGN_THUMBNAIL_ASPECT);
+        let slot = self.attach(
+            parent,
+            self.sized(
+                tree,
+                image,
+                image_width,
+                image_width / CAMPAIGN_THUMBNAIL_ASPECT,
+            ),
+            "AddChildToVerticalBox",
+        );
+        let _ = slot.invoke(
+            "SetHorizontalAlignment",
+            &[Arg::int("InHorizontalAlignment", 2)],
+        );
+        slot.valid()
+    }
+
     fn add_text(&self, tree: Object, parent: Object, value: &str, size: f32, width: f32) -> Object {
+        let text = self.text_widget(tree, value, size, width);
+        self.attach(parent, text, "AddChildToVerticalBox")
+    }
+
+    fn text_widget(&self, tree: Object, value: &str, size: f32, width: f32) -> Object {
         let text = self.widget(tree, "/Script/UMG.TextBlock");
         self.copy_template_font(text);
         let _ = text.set("Font.Size", Value::I32(size as i32));
@@ -747,7 +1204,27 @@ impl NativeMenuRenderer {
                 Value::U32(SELF_HIT_TEST_INVISIBLE),
             )],
         );
-        self.attach(parent, text, "AddChildToVerticalBox")
+        text
+    }
+
+    fn update_status_label(&mut self, menu: &NativeMenu) {
+        let status = self.status_banner(menu);
+        if self.displayed_status != status
+            && self
+                .status_label
+                .invoke("SetText", &[Arg::text("InText", status.clone())])
+        {
+            self.displayed_status = status;
+        }
+    }
+
+    fn status_banner(&self, menu: &NativeMenu) -> String {
+        let maximum = if menu.view().screen == super::Screen::Racing {
+            COMPACT_STATUS_MAX_CHARS
+        } else {
+            240
+        };
+        banner_label(&menu.status_text(), maximum)
     }
 
     fn style_action_button(&self, tree: Object, button: Object, label: &str) -> bool {
@@ -755,7 +1232,7 @@ impl NativeMenuRenderer {
         // nested banner layout: its fixed designer gutters scale each column
         // differently and leave a full banner's height between tiny actions.
         let input = button.get_object("Button_165");
-        let source = self.template.get_object("displayedButton");
+        let source = button.get_object("displayedButton");
         let text = self.widget(tree, "/Script/UMG.TextBlock");
         let retainer = button.get_object("RetainerBox_1");
         if !input.valid() || !source.valid() || !text.valid() || !retainer.valid() {
@@ -764,7 +1241,8 @@ impl NativeMenuRenderer {
         if !input.set("IsFocusable", Value::Bool(true)) {
             return false;
         }
-        self.copy_template_font(text);
+        let source_text = button.get_object("displayedText");
+        self.copy_font(source_text, text);
         let _ = text.set("Font.Size", Value::I32(38));
         let _ = text.set(
             "ColorAndOpacity.SpecifiedColor",
@@ -841,13 +1319,18 @@ impl NativeMenuRenderer {
         if !context.valid() {
             return Object::default();
         }
+        let class = if self.template_class.valid() {
+            self.template_class
+        } else {
+            find(BUTTON_CLASS)
+        };
         let library = find("/Script/UMG.Default__WidgetBlueprintLibrary");
         library
             .call(
                 "Create",
                 &[
                     Arg::object("WorldContextObject", context),
-                    Arg::object("WidgetType", self.template_class),
+                    Arg::object("WidgetType", class),
                     Arg::object("OwningPlayer", self.owner),
                 ],
                 "ReturnValue",
@@ -911,6 +1394,19 @@ impl NativeMenuRenderer {
     fn copy_template_font(&self, target: Object) {
         let source = self.template.get_object("displayedText");
         if source.valid() {
+            self.copy_font(source, target);
+        } else {
+            // Results may outlive the main-menu widget tree. The cooked font
+            // is also used by gameplay UI and can be resolved independently.
+            let font = find(MENU_FONT);
+            if font.valid() {
+                let _ = target.set("Font.FontObject", Value::Object(font));
+            }
+        }
+    }
+
+    fn copy_font(&self, source: Object, target: Object) {
+        if source.valid() {
             let _ = target.set(
                 "Font",
                 Value::Property {
@@ -963,7 +1459,7 @@ impl NativeMenuRenderer {
         }
     }
 
-    fn set_panel_viewport(&self, host: Object, compact: bool) {
+    fn set_panel_viewport(&self, host: Object, size: [f32; 2]) {
         if !host.valid() {
             return;
         }
@@ -989,17 +1485,35 @@ impl NativeMenuRenderer {
             "SetDesiredSizeInViewport",
             &[Arg::vec2(
                 "Size",
-                panel_viewport_size(viewport, scale, compact),
+                panel_viewport_size(viewport, scale, size),
             )],
         );
+        let compact = size[0] < PANEL_WIDTH;
         let _ = host.invoke(
             "SetAlignmentInViewport",
-            &[Arg::vec2("Alignment", [0.0, 0.0])],
+            &[Arg::vec2(
+                "Alignment",
+                if compact { [0.0, 0.0] } else { [0.5, 0.5] },
+            )],
         );
+        let position = if compact {
+            [48.0, 48.0]
+        } else {
+            viewport
+                .zip(scale)
+                .filter(|(pixels, dpi)| {
+                    pixels.iter().all(|value| value.is_finite() && *value > 0.0)
+                        && dpi.is_finite()
+                        && *dpi > 0.0
+                })
+                .map_or([960.0, 540.0], |(pixels, dpi)| {
+                    pixels.map(|value| value / dpi * 0.5)
+                })
+        };
         let _ = host.invoke(
             "SetPositionInViewport",
             &[
-                Arg::vec2("Position", [48.0, 48.0]),
+                Arg::vec2("Position", position),
                 Arg::bool("bRemoveDPIScale", false),
             ],
         );
@@ -1082,6 +1596,9 @@ impl NativeMenuRenderer {
     fn clear_panel(&mut self, menu: &mut NativeMenu) {
         self.remove(self.panel);
         self.panel = Object::default();
+        self.panel_hidden_for_pause = false;
+        self.status_label = Object::default();
+        self.displayed_status.clear();
         self.code_entry = Object::default();
         self.focus_target = Object::default();
         self.navigation_targets.clear();

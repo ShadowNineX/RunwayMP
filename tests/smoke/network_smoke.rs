@@ -1,9 +1,9 @@
-//! Two production Rust ENet clients against the unchanged Go relay.
-//! Start the relay separately (for example `server/runwaymp.exe`) and pass its
+//! Two production Rust ENet clients against the Rust relay.
+//! Start the relay separately (for example `target/debug/runwaymp-server.exe`) and pass its
 //! UDP port as the first argument. This intentionally has no test-only socket
 //! implementation: it exercises `NetworkManager` and rusty_enet end to end.
 use runwaymp::network::NetworkManager;
-use runwaymp::protocol::VehicleAnimation;
+use runwaymp::protocol::{CameraPose, Rot, Vec3, VehicleAnimation};
 use std::{
     env, thread,
     time::{Duration, Instant},
@@ -100,6 +100,19 @@ fn main() {
         flags: 3,
         ..Default::default()
     };
+    let camera = CameraPose {
+        location: Vec3 {
+            x: -788.0,
+            y: 34.0,
+            z: 240.0,
+        },
+        rotation: Rot {
+            pitch: -8.0,
+            yaw: 20.0,
+            roll: 0.0,
+        },
+        fov: 105.0,
+    };
     // The relay only publishes a transform to peers that have reported a pose
     // for this map epoch. Seed the host first, exactly as two live clients do.
     host.send_local_transform(
@@ -131,8 +144,20 @@ fn main() {
     received.clear();
     let deadline = Instant::now() + Duration::from_secs(2);
     while received.is_empty() && Instant::now() < deadline {
-        guest.send_local_transform(
-            epoch, 100, 200, 300, 12., 34., 56., 10., 20., 30., 0.375, animation,
+        guest.send_transform_with_camera(
+            epoch,
+            100,
+            200,
+            300,
+            12.,
+            34.,
+            56.,
+            10.,
+            20.,
+            30.,
+            0.375,
+            animation,
+            Some(camera),
         );
         host.update(|p| received.push(*p), |_| {});
         guest.update(|_| {}, |_| {});
@@ -144,8 +169,9 @@ fn main() {
                 && p.origin_x == 100
                 && p.progress == 0.375
                 && p.animation.wheel_z[4] == 44.
+                && p.camera == Some(camera)
         }),
-        "transform relay/animation layout",
+        "transform relay, animation, and player camera",
     );
     // ENet unreliable traffic can still be in flight after the first accepted
     // guest pose. Drain it before proving a rejected pose is not relayed.

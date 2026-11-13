@@ -133,6 +133,91 @@ fn managed_state_and_spawn_grant_must_bind_to_current_session_map() {
 }
 
 #[test]
+fn queued_correction_is_discarded_when_retry_grant_arrives() {
+    let mut network = managed_session();
+    let mut remote = ignore_remote;
+    let mut left = ignore_left;
+    network.round_id = 3;
+    network.spawn_generation = 1;
+    network.native_ready_sent = true;
+    let correction = PlayerPacket {
+        player_id: 7,
+        map_epoch: 41,
+        round_id: 3,
+        spawn_generation: 1,
+        ..PlayerPacket::default()
+    };
+    network.handle_packet(0, &correction.encode(), true, &mut remote, &mut left);
+    assert!(network.local_correction.is_some());
+    network.handle_packet(1, &spawn_grant(3, 2, 41), true, &mut remote, &mut left);
+    assert!(network.take_local_correction().is_none());
+    assert_eq!(network.take_spawn_grant().unwrap().spawn_generation, 2);
+    network.handle_packet(0, &correction.encode(), true, &mut remote, &mut left);
+    assert!(network.take_local_correction().is_none());
+}
+
+#[test]
+fn reconnect_lifecycle_blocks_local_grants_until_the_next_round() {
+    let mut network = managed_session();
+    let mut remote = ignore_remote;
+    let mut left = ignore_left;
+    network.handle_packet(
+        1,
+        &match_state(5, 3, 41, "level1-01"),
+        true,
+        &mut remote,
+        &mut left,
+    );
+    network.native_ready_sent = true;
+    let eliminated = protocol::encode_lifecycle(7, 3, 1, protocol::LIFECYCLE_ELIMINATED).unwrap();
+    network.handle_packet(1, &eliminated, true, &mut remote, &mut left);
+    assert!(network.is_eliminated());
+    network.handle_packet(1, &spawn_grant(3, 2, 41), true, &mut remote, &mut left);
+    assert!(network.take_spawn_grant().is_none());
+    network.handle_packet(
+        1,
+        &match_state(3, 4, 41, "level1-01"),
+        true,
+        &mut remote,
+        &mut left,
+    );
+    assert!(!network.local_round_complete());
+}
+
+#[test]
+fn a_remote_crash_is_deduplicated_and_cannot_revive_the_old_car() {
+    let mut network = managed_session();
+    network.match_phase = 5;
+    network.round_id = 3;
+    network.managed_state_seen = true;
+    network.roster.insert(8);
+    let crash = RemoteCrashPacket {
+        player_id: 8,
+        map_epoch: 41,
+        round_id: 3,
+        spawn_generation: 2,
+        ..RemoteCrashPacket::default()
+    };
+    let mut packets = Vec::new();
+    let mut remote = |packet: &PlayerPacket| packets.push(packet.spawn_generation);
+    let mut left = ignore_left;
+    network.handle_packet(1, &crash.encode(), true, &mut remote, &mut left);
+    network.handle_packet(1, &crash.encode(), true, &mut remote, &mut left);
+    assert_eq!(network.take_remote_crashes(), [crash]);
+    for spawn_generation in [2, 3] {
+        let transform = PlayerPacket {
+            player_id: 8,
+            map_epoch: 41,
+            round_id: 3,
+            spawn_generation,
+            ..PlayerPacket::default()
+        };
+        network.handle_packet(0, &transform.encode(), false, &mut remote, &mut left);
+    }
+    assert_eq!(packets, [3]);
+}
+
+#[test]
 fn reset_session_discards_managed_clock_and_round_state_for_reconnect() {
     let mut network = managed_session();
     network.match_phase = 5;
@@ -226,7 +311,7 @@ fn native_ready_requires_verified_finish_hook_and_a_queued_packet() {
 }
 
 #[test]
-fn native_ready_requires_an_observed_waiting_or_loading_phase() {
+fn native_ready_can_repeat_when_loading_advances_to_an_active_round() {
     let mut network = managed_session();
     network.ready_intent = true;
     network.managed_state_seen = true;
@@ -237,10 +322,17 @@ fn native_ready_requires_an_observed_waiting_or_loading_phase() {
         finish_hook_supported: true,
         ..ApprovedMapMetadata::default()
     };
-    network.match_phase = 1; // preparing: Go rejects Ready here.
+    network.match_phase = 1;
     assert!(!network.native_ready_prerequisites_met());
     network.match_phase = 0; // worker-confirmed waiting.
     assert!(network.native_ready_prerequisites_met());
+    network.native_ready_sent = true;
+    assert!(!network.native_ready_prerequisites_met());
+    network.match_phase = 5;
+    network.round_id = 1;
+    assert!(network.native_ready_prerequisites_met());
+    network.native_ready_round = 1;
+    assert!(!network.native_ready_prerequisites_met());
     network.managed_state_seen = false;
     assert!(!network.native_ready_prerequisites_met());
 }

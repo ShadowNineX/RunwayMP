@@ -33,7 +33,6 @@ pub enum ActionKind {
     JoinParty,
     LeaveParty,
     LeaveRoom,
-    LeaveMatch,
     Retry,
     SetReady,
     StartMatch,
@@ -42,11 +41,12 @@ pub enum ActionKind {
     SuggestMap,
     VoteMap,
     SetMode,
+    ToggleDeleter,
+    ToggleLateJoin,
     PreviousPage,
     NextPage,
     TogglePrivacy,
     SetPartyReady,
-    ToggleRaceMenu,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -84,6 +84,7 @@ pub struct Room {
     pub players: u32,
     pub max_players: u32,
     pub ping: u32,
+    pub joinable: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -91,6 +92,15 @@ pub struct Map {
     /// Stable `id@revision` key; this is not a player-facing label.
     pub id: String,
     pub name: String,
+}
+
+/// A server-provided result ballot entry. Its stable ID is `id@revision`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MapVote {
+    pub id: String,
+    pub name: String,
+    pub votes: u32,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -114,8 +124,14 @@ pub struct Lobby {
     pub id: String,
     pub name: String,
     pub map_id: String,
+    pub map_name: String,
     pub rules: Rules,
     pub players: u32,
+    /// Server-authoritative room members. This remains separate from the
+    /// `players` count so a pending ENet admission can be shown as Connecting.
+    pub members: Vec<LobbyMember>,
+    pub deleter_enabled: bool,
+    pub allow_join_in_progress: bool,
     pub max_players: u32,
 }
 
@@ -131,18 +147,30 @@ impl Default for Lobby {
             id: String::new(),
             name: String::new(),
             map_id: String::new(),
+            map_name: String::new(),
             rules: Rules::Retry,
             players: 0,
+            members: Vec::new(),
+            deleter_enabled: true,
+            allow_join_in_progress: true,
             max_players: 8,
         }
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LobbyMember {
+    pub display_name: String,
+    pub host: bool,
+    pub local: bool,
+    pub ready: bool,
+    pub admitted: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct View {
     pub open: bool,
     pub queued: bool,
-    pub race_menu_open: bool,
     pub screen: Screen,
     pub refresh_available: bool,
     pub quick_play_available: bool,
@@ -152,10 +180,13 @@ pub struct View {
     pub actions_available: bool,
     pub join_code: String,
     pub status: String,
+    pub stopwatch_only: bool,
     pub error: String,
     pub name: String,
     pub rooms: Vec<Room>,
     pub maps: Vec<Map>,
+    pub ballot: Vec<MapVote>,
+    pub replay_vote: Option<MapVote>,
     pub party: Party,
     pub lobby: Lobby,
 }
@@ -166,16 +197,39 @@ pub struct View {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Row {
     Info(String),
+    /// Compact lobby-presence row. The renderer gives these a smaller,
+    /// single-line treatment so a player status never pushes another player
+    /// out of the narrow lobby viewport.
+    Player(String),
+    Status,
     Heading(String),
     Button {
         label: String,
         action: Action,
         enabled: bool,
     },
+    /// A compact, focusable three-column map chooser. The renderer owns its
+    /// concrete UMG implementation so this model remains game-independent.
+    MapGrid(Vec<MapTile>),
+    MapPickerControls {
+        page: usize,
+        pages: usize,
+        random: Option<bool>,
+    },
     CodeEntry {
         value: String,
         enabled: bool,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MapTile {
+    pub label: String,
+    pub action: Action,
+    pub enabled: bool,
+    /// Native campaign identity passed to the game's screenshot library. This
+    /// never carries remote URLs or packaged texture paths.
+    pub thumbnail_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -204,6 +258,7 @@ pub struct NativeMenu {
 
 impl NativeMenu {
     pub const PAGE_SIZE: usize = 3;
+    pub const MAP_GRID_PAGE_SIZE: usize = 6;
 
     pub fn new() -> Self {
         Self {
@@ -212,7 +267,7 @@ impl NativeMenu {
         }
     }
 
-    pub fn update(&mut self, view: View) {
+    pub fn update(&mut self, mut view: View) {
         // The bridge can see both a native hook and ProcessEvent for one
         // physical click.  A binding is allowed once per game-thread update.
         self.seen_clicks.clear();
@@ -220,10 +275,27 @@ impl NativeMenu {
         if screen_changed {
             self.page = 0;
         }
+        if view.screen == Screen::Lobby
+            && (screen_changed
+                || self.view.lobby.id != view.lobby.id
+                || self.view.lobby.map_id != view.lobby.map_id
+                || self.view.maps != view.maps)
+            && let Some(index) = view.maps.iter().position(|map| map.id == view.lobby.map_id)
+        {
+            self.page = index / Self::MAP_GRID_PAGE_SIZE;
+        }
         if !view.join_code.is_empty() {
             self.join_code = room_or_party_code(&view.join_code);
         }
+        // The status label updates in place. A race clock change must not
+        // tear down the UMG tree or reload the map thumbnails.
+        let status = std::mem::take(&mut view.status);
+        let error = std::mem::take(&mut view.error);
+        self.view.status.clear();
+        self.view.error.clear();
         self.dirty |= self.view != view;
+        view.status = status;
+        view.error = error;
         self.was_open = view.open;
         self.view = view;
     }
@@ -237,6 +309,14 @@ impl NativeMenu {
     pub fn clear_dirty(&mut self) {
         self.dirty = false;
     }
+
+    pub fn status_text(&self) -> std::borrow::Cow<'_, str> {
+        if self.view.error.is_empty() || self.view.screen == Screen::Racing {
+            std::borrow::Cow::Borrowed(&self.view.status)
+        } else {
+            std::borrow::Cow::Owned(format!("Error: {}", self.view.error))
+        }
+    }
     pub fn page(&self) -> usize {
         self.page
     }
@@ -249,12 +329,6 @@ impl NativeMenu {
 
     pub fn take_actions(&mut self) -> Vec<Action> {
         std::mem::take(&mut self.actions)
-    }
-
-    pub fn request_toggle_race_menu(&mut self) {
-        if self.view.open && self.view.screen == Screen::Racing {
-            self.queue(Action::new(ActionKind::ToggleRaceMenu));
-        }
     }
 
     pub fn close(&mut self) {
@@ -313,11 +387,10 @@ impl NativeMenu {
     }
 
     pub fn layout(&mut self) -> Layout {
-        let hud = self.view.screen == Screen::Racing && !self.view.race_menu_open;
-        if hud {
+        if self.view.screen == Screen::Racing {
             return Layout {
                 compact_hud: true,
-                details: vec![Row::Info(self.view.status.clone())],
+                details: vec![Row::Status],
                 ..Layout::default()
             };
         }
@@ -325,11 +398,25 @@ impl NativeMenu {
             title: match self.view.screen {
                 Screen::Browser => "MULTIPLAYER",
                 Screen::Lobby => "CUSTOM LOBBY",
-                Screen::Racing => "RACE MENU",
+                Screen::Racing => unreachable!(),
                 Screen::Results => "RACE RESULTS",
             }
             .into(),
-            subtitle: if self.view.name.is_empty() {
+            subtitle: if self.view.screen == Screen::Lobby {
+                let mut details = Vec::with_capacity(3);
+                if !self.view.join_code.is_empty() {
+                    details.push(format!("Join code {}", self.view.join_code));
+                }
+                details.push(rules_label(self.view.lobby.rules).to_owned());
+                let map_name = &self.view.lobby.map_name;
+                if !map_name.is_empty() {
+                    details.push(format!(
+                        "Selected map  {}",
+                        super::banner_label(map_name, 72)
+                    ));
+                }
+                details.join("  ·  ")
+            } else if self.view.name.is_empty() {
                 "Runway MP".into()
             } else {
                 format!("Runway MP  /  {}", self.view.name)
@@ -340,31 +427,12 @@ impl NativeMenu {
             Screen::Browser => self.browser_layout(&mut layout),
             Screen::Lobby => self.lobby_layout(&mut layout),
             Screen::Results => self.results_layout(&mut layout),
-            Screen::Racing => {
-                layout.details.push(Row::Info("Race in progress".into()));
-                layout.actions.push(button(
-                    "Resume race",
-                    Action::new(ActionKind::ToggleRaceMenu),
-                    true,
-                ));
-            }
+            Screen::Racing => unreachable!(),
         }
-        layout
-            .details
-            .push(Row::Info(if self.view.error.is_empty() {
-                self.view.status.clone()
-            } else {
-                format!("Error: {}", self.view.error)
-            }));
         layout.footer = Some(match self.view.screen {
             Screen::Browser => button(
                 "Back to Neodash",
                 Action::new(ActionKind::CloseMultiplayer),
-                true,
-            ),
-            Screen::Racing => button(
-                "Leave multiplayer",
-                Action::new(ActionKind::LeaveMatch),
                 true,
             ),
             _ => button(
@@ -452,11 +520,16 @@ impl NativeMenu {
                 room.map, room.mode, room.phase
             )));
             layout.details.push(button(
-                "Join lobby",
+                if room.joinable {
+                    "Join lobby"
+                } else {
+                    "Joining closed"
+                },
                 Action::value(ActionKind::JoinRoom, room.id.clone()),
                 self.view.join_code_available
                     && !room.id.is_empty()
                     && room.max_players != 0
+                    && room.joinable
                     && room.players < room.max_players,
             ));
         }
@@ -480,18 +553,42 @@ impl NativeMenu {
 
     fn lobby_layout(&mut self, layout: &mut Layout) {
         let lobby = self.view.lobby.clone();
+        layout.actions.push(Row::Heading(format!(
+            "PLAYERS  {}/{}",
+            lobby.players, lobby.max_players
+        )));
+        if lobby.members.is_empty() {
+            layout
+                .actions
+                .push(Row::Player("Waiting for players to connect…".into()));
+        } else {
+            for member in &lobby.members {
+                layout
+                    .actions
+                    .push(Row::Player(lobby_member_label(member, lobby.rules)));
+            }
+        }
         layout.actions.push(Row::Heading("RACE CONTROLS".into()));
-        layout.actions.push(button(
-            if lobby.ready { "Unready" } else { "Ready" },
-            Action::new(ActionKind::SetReady),
-            self.view.actions_available && lobby.editable,
-        ));
-        layout.actions.push(button(
-            "Start match",
-            Action::new(ActionKind::StartMatch),
-            self.view.actions_available && lobby.owner && lobby.can_start,
-        ));
+        if lobby.rules == Rules::OneLife {
+            layout.actions.push(button(
+                if lobby.ready { "Unready" } else { "Ready" },
+                Action::new(ActionKind::SetReady),
+                self.view.actions_available && lobby.editable,
+            ));
+        }
         if lobby.owner {
+            layout.actions.push(button(
+                "Start match",
+                Action::new(ActionKind::StartMatch),
+                self.view.actions_available && lobby.can_start,
+            ));
+        } else {
+            layout
+                .actions
+                .push(Row::Info("Host starts the race.".into()));
+        }
+        if lobby.owner {
+            layout.actions.push(Row::Heading("MATCH SETTINGS".into()));
             let next = if lobby.rules == Rules::Retry {
                 Rules::OneLife
             } else {
@@ -504,6 +601,24 @@ impl NativeMenu {
                     value: String::new(),
                     rules: next,
                 },
+                self.view.actions_available && lobby.editable,
+            ));
+            layout.actions.push(button(
+                if lobby.deleter_enabled {
+                    "Deleter wall: On"
+                } else {
+                    "Deleter wall: Off"
+                },
+                Action::new(ActionKind::ToggleDeleter),
+                self.view.actions_available && lobby.editable,
+            ));
+            layout.actions.push(button(
+                if lobby.allow_join_in_progress {
+                    "Join mid-race: On"
+                } else {
+                    "Join mid-race: Off"
+                },
+                Action::new(ActionKind::ToggleLateJoin),
                 self.view.actions_available && lobby.editable,
             ));
             layout.actions.push(button(
@@ -523,88 +638,122 @@ impl NativeMenu {
                 self.view.refresh_available,
             ));
         }
-        layout.details.push(Row::Info(lobby.name.clone()));
-        layout.details.push(Row::Info(format!(
-            "{}/{} players  |  {}  |  {}",
-            lobby.players,
-            lobby.max_players,
-            if lobby.private_room {
-                "Private"
-            } else {
-                "Public"
-            },
-            rules_label(lobby.rules)
-        )));
-        if !self.view.join_code.is_empty() {
-            layout
-                .details
-                .push(Row::Info(format!("Join code: {}", self.view.join_code)));
-        }
         layout.details.push(Row::Heading("MAP PICKER".into()));
         let map_count = self.view.maps.len();
-        let (range, pages) = self.page_for(map_count);
+        let (range, pages) = self.map_page_for(map_count);
         let maps = &self.view.maps;
         let alternative = maps
             .iter()
             .any(|map| !map.id.is_empty() && map.id != lobby.map_id);
-        if lobby.owner {
-            layout.details.push(button(
-                "Random map",
-                Action::new(ActionKind::RandomMap),
-                self.view.actions_available && lobby.editable && alternative,
-            ));
+        if maps.is_empty() {
+            layout
+                .details
+                .push(Row::Info("No maps are configured on this server.".into()));
         }
-        layout.details.push(Row::Info(if maps.is_empty() {
-            "No maps are configured on this server.".into()
-        } else if !alternative {
-            "Only one map is configured on this server.".into()
-        } else {
-            format!(
-                "{} maps available. Pick one below or choose Random map.",
-                maps.len()
-            )
-        }));
+        let mut tiles = Vec::with_capacity(range.len());
         for map in &maps[range] {
             let selected = map.id == lobby.map_id;
-            layout.details.push(Row::Info(format!(
-                "{}{}",
-                map.name,
-                if selected { "  (selected)" } else { "" }
-            )));
-            if !selected && lobby.owner {
-                layout.details.push(button(
-                    "Select map",
-                    Action::value(ActionKind::SelectMap, map.id.clone()),
-                    self.view.actions_available && lobby.editable && !map.id.is_empty(),
-                ));
-            }
+            tiles.push(MapTile {
+                label: format!("{}{}", map.name, if selected { "  (selected)" } else { "" }),
+                action: Action::value(ActionKind::SelectMap, map.id.clone()),
+                enabled: !selected
+                    && lobby.owner
+                    && self.view.actions_available
+                    && lobby.editable
+                    && !map.id.is_empty(),
+                thumbnail_id: campaign_thumbnail_id(&map.id),
+            });
         }
-        self.add_paging(layout, pages);
+        if !tiles.is_empty() {
+            layout.details.push(Row::MapPickerControls {
+                page: self.page + 1,
+                pages,
+                random: (lobby.owner && alternative)
+                    .then_some(self.view.actions_available && lobby.editable),
+            });
+            layout.details.push(Row::MapGrid(tiles));
+        }
+        layout.actions.push(Row::Info(format!(
+            "{}  ·  {}",
+            lobby.name,
+            if lobby.private_room {
+                "Private"
+            } else {
+                "Public"
+            }
+        )));
+        if !lobby.owner {
+            layout.actions.push(Row::Info(format!(
+                "Deleter wall {}  ·  Mid-race joining {}",
+                if lobby.deleter_enabled { "on" } else { "off" },
+                if lobby.allow_join_in_progress {
+                    "on"
+                } else {
+                    "off"
+                },
+            )));
+        }
     }
 
     fn results_layout(&mut self, layout: &mut Layout) {
         layout
             .details
             .push(Row::Info("Vote for the next map".into()));
-        let map_count = self.view.maps.len();
-        let (range, pages) = self.page_for(map_count);
-        let maps = &self.view.maps;
-        for map in &maps[range] {
-            layout.details.push(Row::Info(map.name.clone()));
-            layout.details.push(button(
-                "Vote for map",
-                Action::value(ActionKind::VoteMap, map.id.clone()),
-                !map.id.is_empty(),
+        if let Some(replay) = &self.view.replay_vote {
+            layout.actions.push(button(
+                if replay.selected {
+                    format!("Replay voted ({})", replay.votes)
+                } else {
+                    format!("Replay this map ({})", replay.votes)
+                },
+                Action::value(ActionKind::VoteMap, replay.id.clone()),
+                self.view.actions_available && !replay.selected,
             ));
+        }
+        let ballot_count = self.view.ballot.len();
+        let (range, pages) = self.map_page_for(ballot_count);
+        let mut tiles = Vec::with_capacity(range.len());
+        for map in &self.view.ballot[range] {
+            tiles.push(MapTile {
+                label: format!(
+                    "{}  |  {} vote{}{}",
+                    map.name,
+                    map.votes,
+                    if map.votes == 1 { "" } else { "s" },
+                    if map.selected { "  (chosen)" } else { "" }
+                ),
+                action: Action::value(ActionKind::VoteMap, map.id.clone()),
+                enabled: !map.selected && !map.id.is_empty(),
+                thumbnail_id: campaign_thumbnail_id(&map.id),
+            });
+        }
+        if tiles.is_empty() {
+            layout
+                .details
+                .push(Row::Info(if self.view.replay_vote.is_some() {
+                    "Replay is the only available choice.".into()
+                } else {
+                    "Waiting for map choices…".into()
+                }));
+        } else {
+            layout.details.push(Row::MapGrid(tiles));
         }
         self.add_paging(layout, pages);
     }
 
     fn page_for(&mut self, count: usize) -> (std::ops::Range<usize>, usize) {
-        let pages = count.div_ceil(Self::PAGE_SIZE).max(1);
+        self.page_for_size(count, Self::PAGE_SIZE)
+    }
+
+    fn map_page_for(&mut self, count: usize) -> (std::ops::Range<usize>, usize) {
+        self.page_for_size(count, Self::MAP_GRID_PAGE_SIZE)
+    }
+
+    fn page_for_size(&mut self, count: usize, page_size: usize) -> (std::ops::Range<usize>, usize) {
+        let pages = count.div_ceil(page_size).max(1);
         self.page = self.page.min(pages - 1);
-        let begin = self.page * Self::PAGE_SIZE;
-        (begin..(begin + Self::PAGE_SIZE).min(count), pages)
+        let begin = self.page * page_size;
+        (begin..(begin + page_size).min(count), pages)
     }
 
     fn add_paging(&mut self, layout: &mut Layout, pages: usize) {
@@ -662,11 +811,41 @@ fn button(label: impl Into<String>, action: Action, enabled: bool) -> Row {
     }
 }
 
+fn campaign_thumbnail_id(stable_id: &str) -> Option<String> {
+    let native_id = stable_id.split_once('@')?.0;
+    crate::game::campaign::entry(native_id).map(|_| native_id.to_owned())
+}
+
 fn rules_label(rules: Rules) -> &'static str {
     match rules {
         Rules::Retry => "Retry",
         Rules::OneLife => "One life",
     }
+}
+
+fn lobby_member_label(member: &LobbyMember, rules: Rules) -> String {
+    let mut roles = Vec::with_capacity(2);
+    if member.host {
+        roles.push("Host");
+    }
+    if member.local {
+        roles.push("You");
+    }
+    let identity = if roles.is_empty() {
+        member.display_name.clone()
+    } else {
+        format!("{}  [{}]", member.display_name, roles.join(" · "))
+    };
+    let state = if !member.admitted {
+        "Connecting…"
+    } else if rules == Rules::Retry {
+        "Connected"
+    } else if member.ready {
+        "Ready"
+    } else {
+        "Not ready"
+    };
+    format!("{identity}  ·  {state}")
 }
 
 #[cfg(test)]

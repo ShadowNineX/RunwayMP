@@ -13,10 +13,11 @@ use std::{
 use serde_json::{Value as Json, json};
 
 use super::{
-    Action, ActionKind, Lobby, Map, NativeMenu, NativeMenuRenderer, Party, Room, Rules, Screen,
-    View,
+    Action, ActionKind, Lobby, LobbyMember, Map, MapVote, NativeMenu, NativeMenuRenderer, Party,
+    Room, Rules, Screen, View,
 };
 use crate::{
+    game::GameStatus,
     network::{ApprovedMapMetadata, NetworkManager, State as NetworkState},
     services::{
         content::{ContentCache, Manifest},
@@ -55,6 +56,8 @@ pub struct MenuManager {
     catalog_staging: Option<CatalogStaging>,
     catalog_refresh_inflight: bool,
     allow_loopback_content: bool,
+    #[cfg(feature = "dev-tools")]
+    server_dev_tools: bool,
     player_id: String,
     room_id: String,
     worker_id: String,
@@ -64,6 +67,7 @@ pub struct MenuManager {
     last_name_player_id: u32,
     last_name_lookup: Option<Instant>,
     selected_map: String,
+    ballot_generation: u64,
     content_generation: u64,
     prepared_manifest: String,
     content_failed: bool,
@@ -78,6 +82,7 @@ pub struct MenuManager {
     leave_deadline: Option<Instant>,
     next_poll: Instant,
     game_status: String,
+    native_stopwatch_seconds: Option<f32>,
 }
 
 impl MenuManager {
@@ -94,6 +99,8 @@ impl MenuManager {
             catalog_staging: None,
             catalog_refresh_inflight: false,
             allow_loopback_content: false,
+            #[cfg(feature = "dev-tools")]
+            server_dev_tools: false,
             player_id: String::new(),
             room_id: String::new(),
             worker_id: String::new(),
@@ -103,6 +110,7 @@ impl MenuManager {
             last_name_player_id: 0,
             last_name_lookup: None,
             selected_map: String::new(),
+            ballot_generation: 0,
             content_generation: 0,
             prepared_manifest: String::new(),
             content_failed: false,
@@ -117,11 +125,116 @@ impl MenuManager {
             leave_deadline: None,
             next_poll: Instant::now(),
             game_status: String::new(),
+            native_stopwatch_seconds: None,
         }
     }
 
     pub fn multiplayer_active(&self) -> bool {
         self.view.open
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub fn local_dev_tools(&self) -> bool {
+        self.view.open
+            && self.authenticated
+            && !self.leaving
+            && !self.faulted
+            && self.allow_loopback_content
+            && self.server_dev_tools
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn dev_assignment(&self) -> Option<(&str, &str)> {
+        (self.local_dev_tools() && !self.room_id.is_empty() && !self.worker_id.is_empty())
+            .then_some((&self.room_id, &self.worker_id))
+    }
+
+    #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+    pub(crate) fn dev_campaign_step(
+        &mut self,
+        network: &mut NetworkManager,
+        host: bool,
+        room_name: &str,
+        map_id: &str,
+        revision: &str,
+    ) -> Result<bool, String> {
+        if self.faulted {
+            return Err("Unreal integration stopped".into());
+        }
+        if !self.view.open {
+            let local_config = bounded_configuration(&self.mod_root.join("client.json"))
+                .ok()
+                .and_then(|value| serde_json::from_str::<Json>(&value).ok())
+                .is_some_and(|value| {
+                    value.get("local_dev_auth").and_then(Json::as_bool) == Some(true)
+                        && value.get("allow_loopback_http").and_then(Json::as_bool) == Some(true)
+                        && is_loopback_http(&text(&value, "master_url"))
+                });
+            if !local_config {
+                return Err("Campaign automation requires the loopback development master".into());
+            }
+            self.enter(network);
+            return Ok(false);
+        }
+        if self.mutating || self.leaving {
+            return Ok(false);
+        }
+        if !self.authenticated {
+            return if self.view.error.is_empty() {
+                Ok(false)
+            } else {
+                Err(self.view.error.clone())
+            };
+        }
+        if !self.local_dev_tools() {
+            return Err("The master did not authorize development tools".into());
+        }
+        if !self.room_id.is_empty() && self.room_name != room_name {
+            self.action(network, Action::new(ActionKind::LeaveRoom));
+            return Ok(false);
+        }
+        if map_id.is_empty() {
+            return Ok(self.room_id.is_empty());
+        }
+        let selected = format!("{map_id}@{revision}");
+        if self.room_id.is_empty() {
+            if host && self.catalog.contains_key(&selected) {
+                self.send("create", "POST", "/v1/rooms", json!({
+                    "name": room_name, "public": true, "mode": "retry", "deleter_enabled": true,
+                    "allow_join_in_progress": false, "playlist": [{"id": map_id, "revision": revision}],
+                }));
+            } else if !host
+                && let Some(room) = self
+                    .view
+                    .rooms
+                    .iter()
+                    .find(|room| room.name == room_name && room.joinable)
+            {
+                self.action(
+                    network,
+                    Action::value(ActionKind::JoinRoom, room.id.clone()),
+                );
+            }
+            return Ok(false);
+        }
+        if self.selected_map != selected {
+            return Err("The test room has a different catalog revision".into());
+        }
+        if self.content_failed || network.state() == NetworkState::Failed {
+            return Err(self.view.error.clone());
+        }
+        let both_admitted = self
+            .view
+            .lobby
+            .members
+            .iter()
+            .filter(|member| member.admitted)
+            .count()
+            == 2;
+        if host && self.view.lobby.can_start && both_admitted {
+            self.action(network, Action::new(ActionKind::StartMatch));
+        }
+        Ok(network.dev_worker() && self.approved_metadata.content_verified)
     }
     /// This identity is sampled from the current native world, including
     /// singleplayer; the last network status is not an authority for eviction.
@@ -138,9 +251,9 @@ impl MenuManager {
             Some(_) => self.content.confirm_no_native_level(),
         }
     }
-    pub fn toggle_race_menu(&mut self) {
+    pub fn close_for_native_main_menu(&mut self) {
         if self.view.open {
-            self.native.request_toggle_race_menu();
+            self.native.close();
         }
     }
 
@@ -151,7 +264,7 @@ impl MenuManager {
         self.renderer.on_event(&mut self.native, object, name)
     }
 
-    pub fn update(&mut self, network: &mut NetworkManager) {
+    pub fn update(&mut self, network: &mut NetworkManager, native_pause_open: bool) {
         if self.faulted {
             self.native.take_actions();
             return;
@@ -202,7 +315,7 @@ impl MenuManager {
                 };
                 self.approved_metadata.content_verified = true;
                 network.set_approved_map(self.approved_metadata.clone());
-                self.view.status = "Map content verified. Loading and preparing the race…".into();
+                self.view.status = "Installed map verified.".into();
             }
             if self.leaving
                 && self
@@ -239,18 +352,24 @@ impl MenuManager {
         self.view.party_available = self.view.actions_available && self.room_id.is_empty();
         self.view.queued = self.queued;
         self.view.name = self.display_name.clone();
-        self.native.update(self.view.clone());
-        self.renderer.update(&mut self.native);
+        let render_view = if self.view.screen == Screen::Racing {
+            View {
+                open: self.view.open,
+                screen: self.view.screen,
+                status: self.view.status.clone(),
+                stopwatch_only: self.view.stopwatch_only,
+                ..View::default()
+            }
+        } else {
+            self.view.clone()
+        };
+        self.native.update(render_view);
+        self.renderer.update(&mut self.native, native_pause_open);
     }
 
-    pub fn publish(
-        &mut self,
-        network: &NetworkManager,
-        _level_name: &str,
-        _visible: u32,
-        game_status: &str,
-    ) {
-        self.game_status = game_status.to_owned();
+    pub fn publish(&mut self, network: &NetworkManager, status: &GameStatus) {
+        self.game_status.clone_from(&status.status);
+        self.native_stopwatch_seconds = status.native_stopwatch_seconds;
         if self.view.open {
             self.publish_network(network);
         }
@@ -283,7 +402,6 @@ impl MenuManager {
         match action.kind {
             ActionKind::OpenMultiplayer => self.enter(network),
             ActionKind::CloseMultiplayer => self.leave(network),
-            ActionKind::ToggleRaceMenu => self.view.race_menu_open = !self.view.race_menu_open,
             _ if !self.authenticated || self.leaving || self.faulted => {}
             ActionKind::Refresh => {
                 if self.content_failed {
@@ -313,7 +431,12 @@ impl MenuManager {
                 self.send("cancel_queue", "DELETE", "/v1/queue", json!({}));
             }
             ActionKind::CreateRoom => {
-                if let Some(map) = self.catalog.values().next().cloned() {
+                let initial = self
+                    .catalog
+                    .values()
+                    .find(|map| self.allow_loopback_content && map.id == "level1-01")
+                    .or_else(|| self.catalog.values().next());
+                if let Some(map) = initial {
                     let name = if self.display_name.is_empty() {
                         "Custom match".to_owned()
                     } else {
@@ -362,7 +485,7 @@ impl MenuManager {
                     json!({"ready":!self.view.party.ready}),
                 );
             }
-            ActionKind::LeaveMatch | ActionKind::LeaveRoom => {
+            ActionKind::LeaveRoom => {
                 self.content_generation = self.content_generation.wrapping_add(1);
                 self.content.cancel(self.content_generation);
                 self.prepared_manifest.clear();
@@ -379,7 +502,7 @@ impl MenuManager {
                     );
                 }
             }
-            ActionKind::SetReady => {
+            ActionKind::SetReady if self.view.lobby.rules == Rules::OneLife => {
                 self.send(
                     if self.view.lobby.ready {
                         "unready"
@@ -399,23 +522,36 @@ impl MenuManager {
                     json!({}),
                 );
             }
-            ActionKind::Retry => network.request_retry(),
+            // Retry is a managed race control.  Keep this guard here as well
+            // as in the native game hook so a delayed UMG click cannot revive
+            // an eliminated One Life player.
+            ActionKind::Retry if !network.is_one_life_match() => network.request_retry(),
+            ActionKind::Retry => {
+                self.view.status = "One Life racers spectate after elimination.".into();
+            }
             ActionKind::SelectMap
             | ActionKind::RandomMap
             | ActionKind::TogglePrivacy
+            | ActionKind::ToggleDeleter
+            | ActionKind::ToggleLateJoin
             | ActionKind::SetMode => self.update_settings(action),
-            ActionKind::VoteMap | ActionKind::SuggestMap => {
-                if let Some(map) = self.catalog.get(&action.value) {
-                    let suffix = if action.kind == ActionKind::VoteMap {
-                        "vote"
-                    } else {
-                        "suggest"
-                    };
+            ActionKind::VoteMap => {
+                if self.view.screen == Screen::Results
+                    && self.view.actions_available
+                    && self.ballot_generation != 0
+                    && self
+                        .view
+                        .ballot
+                        .iter()
+                        .chain(self.view.replay_vote.iter())
+                        .any(|map| map.id == action.value)
+                    && let Some((id, revision)) = action.value.split_once('@')
+                {
                     self.send(
                         "vote",
                         "POST",
-                        &format!("/v1/rooms/{}/{}", self.room_id, suffix),
-                        json!({"id":map.id,"revision":map.revision}),
+                        &format!("/v1/rooms/{}/vote", self.room_id),
+                        json!({"id":id,"revision":revision,"ballot_generation":self.ballot_generation}),
                     );
                 }
             }
@@ -434,6 +570,7 @@ impl MenuManager {
             ..View::default()
         };
         self.catalog.clear();
+        self.ballot_generation = 0;
         self.clear_catalog_staging();
         self.authenticated = false;
         self.auth_sent = false;
@@ -528,6 +665,9 @@ impl MenuManager {
     }
 
     fn revoke_content(&mut self, network: &mut NetworkManager) {
+        self.ballot_generation = 0;
+        self.view.ballot.clear();
+        self.view.replay_vote = None;
         self.content_generation = self.content_generation.wrapping_add(1);
         self.content.cancel(self.content_generation);
         self.prepared_manifest.clear();
@@ -729,6 +869,11 @@ impl MenuManager {
                 self.platform.set_token(token.into());
                 self.player_id = player.into();
                 self.authenticated = true;
+                #[cfg(feature = "dev-tools")]
+                {
+                    self.server_dev_tools =
+                        value.get("dev_tools").and_then(Json::as_bool) == Some(true);
+                }
                 self.view.status = "Choose a race or create a custom match.".into();
                 self.refresh(true);
             }
@@ -930,6 +1075,11 @@ impl MenuManager {
                 .get("playlist")
                 .and_then(Json::as_array)
                 .and_then(|items| items.first());
+            let phase = text(room, "phase");
+            let late_join = room
+                .get("allow_join_in_progress")
+                .and_then(Json::as_bool)
+                .unwrap_or(true);
             visible.push(Room {
                 id: id.into(),
                 name: text(room, "name"),
@@ -937,7 +1087,15 @@ impl MenuManager {
                     .map(|v| text(v, "display_name"))
                     .unwrap_or_default(),
                 mode: text(room, "mode"),
-                phase: text(room, "phase"),
+                joinable: room.get("joinable").and_then(Json::as_bool).unwrap_or(
+                    phase == "waiting"
+                        || (late_join
+                            && matches!(
+                                phase.as_str(),
+                                "loading" | "staging" | "countdown" | "racing"
+                            )),
+                ),
+                phase,
                 players: number(room, "players"),
                 max_players: number(room, "capacity"),
                 ping: 0,
@@ -984,8 +1142,21 @@ impl MenuManager {
             self.view.error = "The service returned an invalid room.".into();
             return;
         }
+        let membership_changed = !self.room_id.is_empty() && self.room_id != id;
+        let fresh_membership =
+            membership_changed || matches!(tag, "join" | "create" | "reconnect" | "queue");
+        let previous_members = self.view.lobby.members.clone();
         self.room_id = id.clone();
         self.room_name = text(room, "name");
+        (
+            self.ballot_generation,
+            self.view.ballot,
+            self.view.replay_vote,
+        ) = if text(room, "phase") == "results" {
+            room_ballot(value).unwrap_or_default()
+        } else {
+            (0, Vec::new(), None)
+        };
         let manifest = room
             .get("playlist")
             .and_then(Json::as_array)
@@ -999,7 +1170,28 @@ impl MenuManager {
             .unwrap_or_else(|| room.get("join_code").and_then(Json::as_str).unwrap_or(""))
             .into();
         let owner = value.get("owner_id").and_then(Json::as_str) == Some(&self.player_id);
-        let ready = if tag == "me" {
+        let members = room_members(value, room, &self.player_id, &text(value, "owner_id"))
+            .unwrap_or_else(|| {
+                if fresh_membership {
+                    Vec::new()
+                } else {
+                    previous_members
+                }
+            });
+        // Join, create, reconnect and matchmaking replies establish a fresh
+        // membership, so their own_ready value must win.  Other mutations can
+        // race the local ready button and deliberately preserve its pending
+        // state until the regular /me reconciliation arrives.
+        let rules = if text(room, "mode") == "one_life" {
+            Rules::OneLife
+        } else {
+            Rules::Retry
+        };
+        let ready = if tag == "me"
+            || membership_changed
+            || rules != self.view.lobby.rules
+            || matches!(tag, "join" | "create" | "reconnect" | "queue")
+        {
             value
                 .get("own_ready")
                 .and_then(Json::as_bool)
@@ -1021,15 +1213,31 @@ impl MenuManager {
             id,
             name: self.room_name.clone(),
             map_id: self.selected_map.clone(),
-            rules: if text(room, "mode") == "one_life" {
-                Rules::OneLife
-            } else {
-                Rules::Retry
-            },
+            map_name: manifest
+                .map(|map| {
+                    let display = text(map, "display_name");
+                    if display.is_empty() {
+                        text(map, "id")
+                    } else {
+                        display
+                    }
+                })
+                .unwrap_or_default(),
+            rules,
             players: number(room, "players"),
+            members,
+            deleter_enabled: room
+                .get("deleter_enabled")
+                .and_then(Json::as_bool)
+                .unwrap_or(true),
+            allow_join_in_progress: room
+                .get("allow_join_in_progress")
+                .and_then(Json::as_bool)
+                .unwrap_or(true),
             max_players: number(room, "capacity"),
         };
-        network.set_ready_intent(self.view.lobby.ready);
+        let native_ready_intent = self.view.lobby.rules == Rules::Retry || self.view.lobby.ready;
+        network.set_ready_intent(native_ready_intent);
         self.view.screen = Screen::Lobby;
         self.queued = false;
         self.view.status = format!("Room: {} · {}", self.room_name, text(room, "phase"));
@@ -1053,7 +1261,7 @@ impl MenuManager {
                 }
                 // `initialize` resets network session state, including the
                 // ready intent just reconciled from this membership response.
-                network.set_ready_intent(self.view.lobby.ready);
+                network.set_ready_intent(native_ready_intent);
                 self.prepared_manifest.clear();
             }
         }
@@ -1086,12 +1294,24 @@ impl MenuManager {
             .and_then(Json::as_bool)
             .unwrap_or(false)
             || !text(manifest, "download_url").is_empty();
+        let local_campaign = manifest.get("local_campaign").and_then(Json::as_bool) == Some(true);
+        if local_campaign
+            && (!self.allow_loopback_content
+                || custom
+                || crate::game::campaign::entry(&id).is_none())
+        {
+            self.content_failed = true;
+            self.view.error =
+                "This campaign manifest requires the built-in local test catalog.".into();
+            return;
+        }
         let mut approved = ApprovedMapMetadata {
             id: id.clone(),
             revision,
             content_hash: content_hash.clone(),
             build_identifier: text(manifest, "build_identifier"),
             custom_content: custom,
+            local_campaign,
             ..ApprovedMapMetadata::default()
         };
         approved.expected_start_present = vector3(
@@ -1139,11 +1359,9 @@ impl MenuManager {
         if self.room_id.is_empty() {
             return;
         }
-        if matches!(action.kind, ActionKind::SelectMap | ActionKind::RandomMap)
-            && (!self.view.actions_available || !self.view.lobby.owner || !self.view.lobby.editable)
-        {
+        if !self.view.actions_available || !self.view.lobby.owner || !self.view.lobby.editable {
             self.view.error =
-                "Only the room owner can change maps while the room is waiting.".into();
+                "Only the room owner can change settings while the room is waiting.".into();
             return;
         }
         let selected = if action.kind == ActionKind::SelectMap {
@@ -1193,11 +1411,54 @@ impl MenuManager {
         } else {
             !self.view.lobby.private_room
         };
-        self.send("settings", "PUT", &format!("/v1/rooms/{}/settings", self.room_id), json!({"name":self.room_name,"public":public,"mode":if rules==Rules::OneLife{"one_life"}else{"retry"},"playlist":[{"id":map.id,"revision":map.revision}]}));
+        let mut settings = json!({
+            "name": self.room_name,
+            "public": public,
+            "mode": if rules == Rules::OneLife { "one_life" } else { "retry" },
+            "playlist": [{"id":map.id,"revision":map.revision}]
+        });
+        if action.kind == ActionKind::ToggleDeleter {
+            settings["deleter_enabled"] = (!self.view.lobby.deleter_enabled).into();
+        }
+        if action.kind == ActionKind::ToggleLateJoin {
+            settings["allow_join_in_progress"] = (!self.view.lobby.allow_join_in_progress).into();
+        }
+        self.send(
+            "settings",
+            "PUT",
+            &format!("/v1/rooms/{}/settings", self.room_id),
+            settings,
+        );
     }
     fn publish_network(&mut self, network: &NetworkManager) {
+        self.view.stopwatch_only = false;
         if network.is_managed_match() {
             match network.match_phase() {
+                0 if self.view.lobby.active && self.view.lobby.editable => {
+                    self.view.status = if self.view.lobby.rules == Rules::Retry {
+                        if self.view.lobby.can_start {
+                            "Start match to load the selected map."
+                        } else if self.view.lobby.owner {
+                            "Waiting for players to connect."
+                        } else {
+                            "Waiting for the host to start."
+                        }
+                    } else if self.view.lobby.can_start {
+                        "Everyone is ready. Start match to load the selected map."
+                    } else if self.view.lobby.ready {
+                        "You’re ready. Waiting for the other players or the host."
+                    } else {
+                        "Select Ready when you’re ready to race."
+                    }
+                    .into();
+                }
+                2 => {
+                    self.view.status = if self.game_status.is_empty() {
+                        "Loading the selected map…".into()
+                    } else {
+                        self.game_status.clone()
+                    };
+                }
                 3 | 4 => {
                     self.view.status = if network.clock_ready() {
                         format!(
@@ -1209,26 +1470,204 @@ impl MenuManager {
                     }
                 }
                 5 => {
+                    if network.is_one_life_match() && network.is_eliminated() {
+                        self.view.screen = Screen::Racing;
+                        self.view.status = one_life_race_status(&self.game_status, true, false)
+                            .expect("eliminated One Life status");
+                        return;
+                    }
+                    if network.local_round_complete() {
+                        self.view.screen = Screen::Racing;
+                        self.view.status = one_life_race_status(&self.game_status, false, true)
+                            .expect("finished One Life status");
+                        return;
+                    }
+                    if network.spawn_generation() == 0 {
+                        self.view.screen = Screen::Lobby;
+                        self.view.status = if self.view.lobby.allow_join_in_progress {
+                            if self.game_status.is_empty() {
+                                "Joining the current race…".into()
+                            } else {
+                                self.game_status.clone()
+                            }
+                        } else {
+                            "Waiting for the next round.".into()
+                        };
+                        return;
+                    }
                     self.view.screen = Screen::Racing;
-                    self.view.status = if network.clock_ready() {
-                        format!(
-                            "Race {:.1} s · {}",
-                            network.race_time_seconds().max(0.0),
-                            self.game_status
-                        )
-                    } else {
-                        "Clock synchronization stale; waiting for the server.".into()
-                    };
+                    (self.view.status, self.view.stopwatch_only) = racing_overlay_status(
+                        network.clock_ready(),
+                        &self.game_status,
+                        self.native_stopwatch_seconds,
+                    );
                 }
                 6 => {
                     self.view.screen = Screen::Results;
-                    self.view.status = "Round complete. Vote for the next approved map.".into();
+                    self.view.status =
+                        voting_status(network.clock_ready(), network.phase_remaining_seconds());
                 }
                 _ if !self.game_status.is_empty() => self.view.status = self.game_status.clone(),
                 _ => {}
             }
         }
     }
+}
+
+fn racing_overlay_status(
+    clock_ready: bool,
+    status: &str,
+    native_time: Option<f32>,
+) -> (String, bool) {
+    if !clock_ready {
+        return ("Waiting for race synchronization…".into(), false);
+    }
+    match status {
+        "Waiting for the server to reset the car"
+        | "Waiting for Neodash to respawn the local car" => ("Respawning…".into(), false),
+        "Waiting for the server to confirm elimination" => {
+            ("Waiting for elimination…".into(), false)
+        }
+        "Gameplay update failed safely" => {
+            ("Multiplayer sync stopped. Restart Neodash.".into(), false)
+        }
+        _ => native_time.map_or_else(
+            || (String::new(), false),
+            |seconds| {
+                let millis = (f64::from(seconds) * 1000.0).round() as u64;
+                (
+                    format!(
+                        "{:02}:{:02}.{:03}",
+                        millis / 60_000,
+                        millis / 1000 % 60,
+                        millis % 1000
+                    ),
+                    true,
+                )
+            },
+        ),
+    }
+}
+
+fn one_life_race_status(game_status: &str, eliminated: bool, finished: bool) -> Option<String> {
+    if eliminated {
+        return Some(if game_status.starts_with("Spectat") {
+            game_status.to_owned()
+        } else {
+            "Eliminated · Waiting for the race camera".into()
+        });
+    }
+    finished.then(|| "Finished · Waiting for the round to end.".into())
+}
+
+fn voting_status(clock_ready: bool, seconds_remaining: f64) -> String {
+    if clock_ready {
+        format!(
+            "Vote for the next approved map · {:.0} s remaining",
+            seconds_remaining.max(0.0).ceil()
+        )
+    } else {
+        "Vote for the next approved map · Synchronizing vote timer…".into()
+    }
+}
+
+#[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
+pub(crate) fn dev_tab_configured(mod_root: &std::path::Path) -> bool {
+    bounded_configuration(&mod_root.join("client.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Json>(&text).ok())
+        .is_some_and(|config| {
+            config.get("local_dev_auth").and_then(Json::as_bool) == Some(true)
+                && config.get("allow_loopback_http").and_then(Json::as_bool) == Some(true)
+                && config
+                    .get("master_url")
+                    .and_then(Json::as_str)
+                    .is_some_and(is_loopback_http)
+        })
+}
+
+fn room_ballot(value: &Json) -> Option<(u64, Vec<MapVote>, Option<MapVote>)> {
+    let generation = value
+        .get("ballot_generation")?
+        .as_u64()
+        .filter(|value| *value != 0)?;
+    let items = value.get("ballot")?.as_array()?;
+    let replay = value.get("replay").filter(|item| !item.is_null());
+    if (items.is_empty() && replay.is_none()) || items.len() > 6 {
+        return None;
+    }
+    let own_vote = value
+        .get("own_vote")
+        .and_then(Json::as_str)
+        .unwrap_or_default();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut ballot = Vec::with_capacity(items.len());
+    let mut parse = |item: &Json| {
+        let id = item.get("id")?.as_str()?;
+        let revision = item.get("revision")?.as_str()?;
+        let name = item.get("display_name")?.as_str()?;
+        let votes = u32::try_from(item.get("votes")?.as_u64()?).ok()?;
+        if !valid_id(id)
+            || !ids.insert(id.to_owned())
+            || revision.is_empty()
+            || revision.len() > 128
+            || name.is_empty()
+            || name.len() > 512
+            || votes > 8
+        {
+            return None;
+        }
+        let key = format!("{id}@{revision}");
+        Some(MapVote {
+            selected: key == own_vote,
+            id: key,
+            name: name.into(),
+            votes,
+        })
+    };
+    for item in items {
+        ballot.push(parse(item)?);
+    }
+    let replay = match replay {
+        Some(item) => Some(parse(item)?),
+        None => None,
+    };
+    Some((generation, ballot, replay))
+}
+
+fn room_members(
+    response: &Json,
+    room: &Json,
+    local_player_id: &str,
+    owner_id: &str,
+) -> Option<Vec<LobbyMember>> {
+    const MAX_ROOM_MEMBERS: usize = 8;
+    let members = response
+        .get("members")
+        .or_else(|| room.get("members"))?
+        .as_array()?;
+    if members.len() > MAX_ROOM_MEMBERS {
+        return None;
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut parsed = Vec::with_capacity(members.len());
+    for member in members {
+        let player_id = member.get("player_id")?.as_str()?;
+        let display_name = normalize_display_name(member.get("display_name")?.as_str()?);
+        let ready = member.get("lobby_ready")?.as_bool()?;
+        let admitted = member.get("admitted")?.as_bool()?;
+        if !valid_id(player_id) || display_name.is_empty() || !ids.insert(player_id) {
+            return None;
+        }
+        parsed.push(LobbyMember {
+            display_name,
+            host: player_id == owner_id,
+            local: player_id == local_player_id,
+            ready,
+            admitted,
+        });
+    }
+    Some(parsed)
 }
 
 fn bounded_configuration(path: &std::path::Path) -> std::io::Result<String> {

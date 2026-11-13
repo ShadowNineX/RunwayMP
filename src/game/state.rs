@@ -79,6 +79,7 @@ pub struct GameStatus {
     pub status: String,
     pub remote_visible_count: u32,
     pub gameplay_ready: bool,
+    pub native_stopwatch_seconds: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -119,6 +120,7 @@ pub struct ApprovedMap {
     pub native_id: String,
     pub native_path: String,
     pub custom_content: bool,
+    pub local_campaign: bool,
     pub content_verified: bool,
     pub expected_start_present: bool,
     pub expected_start: Option<Anchor>,

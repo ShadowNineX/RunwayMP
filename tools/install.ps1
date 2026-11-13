@@ -1,6 +1,7 @@
 param(
     [string]$GameDirectory = 'G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64',
-    [ValidateSet('dx11', 'opengl', 'keep')][string]$GraphicsAPI = 'keep'
+    [ValidateSet('dx11', 'opengl', 'keep')][string]$GraphicsAPI = 'keep',
+    [switch]$DevTools
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
@@ -14,6 +15,10 @@ if (Get-Process -Name Runway-Win64-Shipping -ErrorAction SilentlyContinue) {
 $sources = @{
     'Mods\RunwayMP\dlls\main.dll' = 'dist\client\Mods\RunwayMP\dlls\main.dll'
     'Mods\RunwayMP\client.json' = 'dist\client\Mods\RunwayMP\client.json'
+}
+if ($DevTools) {
+    $sources['Mods\RunwayMP\dlls\main.dll'] = 'dist\dev-build\Mods\RunwayMP\dlls\main.dll'
+    $sources['Mods\RunwayMP\client.json'] = 'config\client.json'
 }
 # client.json belongs to the operator. Package defaults only seed new installs.
 if (Test-Path -LiteralPath (Join-Path $gameRoot 'Mods\RunwayMP\client.json')) {

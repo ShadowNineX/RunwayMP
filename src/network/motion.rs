@@ -6,6 +6,14 @@ pub struct RemotePose {
     pub rotation: [f64; 3],
     pub progress: f32,
     pub animation: VehicleAnimation,
+    pub camera: Option<RemoteCamera>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemoteCamera {
+    pub position: [f64; 3],
+    pub rotation: [f32; 3],
+    pub fov: f32,
 }
 impl Default for RemotePose {
     fn default() -> Self {
@@ -14,6 +22,7 @@ impl Default for RemotePose {
             rotation: [0.; 3],
             progress: -1.,
             animation: VehicleAnimation::default(),
+            camera: None,
         }
     }
 }
@@ -46,6 +55,19 @@ impl RemoteMotion {
             rotation: [p.pitch as f64, p.yaw as f64, p.roll as f64],
             progress: p.progress,
             animation: p.animation,
+            camera: p.camera.map(|camera| RemoteCamera {
+                position: [
+                    f64::from(p.origin_x) + f64::from(camera.location.x),
+                    f64::from(p.origin_y) + f64::from(camera.location.y),
+                    f64::from(p.origin_z) + f64::from(camera.location.z),
+                ],
+                rotation: [
+                    camera.rotation.pitch,
+                    camera.rotation.yaw,
+                    camera.rotation.roll,
+                ],
+                fov: camera.fov,
+            }),
         };
         if let Some(last) = self.samples.back_mut() {
             let d = (0..3)
@@ -117,9 +139,33 @@ impl RemoteMotion {
             if a >= 1. {
                 r.animation = y
             }
+            r.camera = match (prev.pose.camera, next.pose.camera) {
+                (_, next) if a >= 1.0 => next,
+                (Some(from), Some(to)) => Some(interpolate_camera(from, to, a)),
+                (previous, _) => previous,
+            };
             return r;
         }
         self.samples.back().unwrap().pose.clone()
+    }
+}
+
+fn interpolate_camera(from: RemoteCamera, to: RemoteCamera, alpha: f64) -> RemoteCamera {
+    let rotation_delta =
+        std::array::from_fn::<_, 3, _>(|axis| short_angle(to.rotation[axis] - from.rotation[axis]));
+    // A view change such as looking straight backwards is a cut in Neodash.
+    // Preserve that cut without resetting the car's interpolation history.
+    if rotation_delta.iter().any(|delta| delta.abs() > 120.0) {
+        return from;
+    }
+    RemoteCamera {
+        position: std::array::from_fn(|axis| {
+            from.position[axis] + (to.position[axis] - from.position[axis]) * alpha
+        }),
+        rotation: std::array::from_fn(|axis| {
+            from.rotation[axis] + rotation_delta[axis] * alpha as f32
+        }),
+        fov: from.fov + (to.fov - from.fov) * alpha as f32,
     }
 }
 fn short_angle(d: f32) -> f32 {

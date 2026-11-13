@@ -8,23 +8,26 @@ fn allowed_reentrant_reset_is_delivered_without_retaining_a_world_object() {
         deferred_event("GameModeSinglePlayer_C", "LevelReset", suppress),
         Some(DeferredEvent::NativeReset)
     ));
-    assert!(deferred_event("Other_C", "LevelReset", false).is_none());
-    assert!(matches!(
-        deferred_event("GameModeSinglePlayer_C", "LevelReset", true),
-        Some(DeferredEvent::RetryOrDeath)
+    // Neodash opens its own menu. The managed world policy handles pausing.
+    assert!(!busy_suppression(
+        "PC_MainMenu_C",
+        "InpActEvt_pause_K2Node_InputActionEvent_1",
+        1
     ));
+    assert!(deferred_event("Other_C", "LevelReset", false).is_none());
+    assert!(deferred_event("GameModeSinglePlayer_C", "LevelReset", true).is_none());
     assert!(matches!(
         deferred_event("GameModeSinglePlayer_C", "playerMapFinish", true),
         Some(DeferredEvent::Finish)
     ));
-    assert!(matches!(
+    assert!(
         deferred_event(
             "PC_MainMenu_C",
             "InpActEvt_pause_K2Node_InputActionEvent_1",
-            true
-        ),
-        Some(DeferredEvent::RaceMenu)
-    ));
+            false
+        )
+        .is_none()
+    );
     assert!(deferred_event("leaderboardManager_C", "submitMapFinishTime", true).is_none());
 }
 #[test]
@@ -41,6 +44,52 @@ fn loading_reset_is_allowed_but_managed_finish_is_suppressed() {
         1 | 8
     ));
     assert!(!busy_suppression("OtherGameMode_C", "LevelReset", 1));
+}
+
+#[test]
+fn a_reentrant_deleter_check_waits_for_its_managed_pawn_to_be_validated() {
+    assert!(busy_suppression("newCar_C", "handleDeleter", 1 | 8));
+    assert!(!busy_suppression("newCar_C", "handleDeleter", 0));
+    assert!(!busy_suppression("ghostCar_C", "handleDeleter", 1));
+    assert!(!busy_suppression("newCar_C", "Death", 1));
+}
+
+#[test]
+fn restart_inputs_are_deferred_only_during_a_managed_race() {
+    for (class, name) in [
+        (
+            "PC_MainMenu_C",
+            "InpActEvt_restartLevel_K2Node_InputActionEvent_4",
+        ),
+        (
+            "newCar_C",
+            "InpActEvt_restartLevel_K2Node_InputActionEvent_7",
+        ),
+    ] {
+        assert!(!busy_suppression(class, name, 1));
+        assert!(busy_suppression(class, name, 1 | 4));
+        assert!(matches!(
+            deferred_event(class, name, true),
+            Some(DeferredEvent::RestartInput)
+        ));
+    }
+}
+
+#[test]
+fn camera_toggle_uses_native_binding_only_while_spectating() {
+    let name = "InpActEvt_toggleSpectatorFreeLook_K2Node_InputActionEvent_0";
+    let class = "PC_MainMenu_C";
+    assert!(!busy_suppression(class, name, 1 | 4));
+    assert!(busy_suppression(
+        class,
+        name,
+        super::SPECTATOR_CAMERA_EVENT_POLICY
+    ));
+    assert!(matches!(
+        deferred_event(class, name, true),
+        Some(DeferredEvent::SpectatorCameraInput)
+    ));
+    assert!(deferred_event(class, name, false).is_none());
 }
 #[test]
 fn leaderboard_taint_survives_disconnect_without_blocking_other_objects() {

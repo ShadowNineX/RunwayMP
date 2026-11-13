@@ -3,6 +3,42 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 
+#[test]
+fn results_membership_uses_authoritative_ballot_counts_and_clears_them_next_round() {
+    let (mut menu, mut network) = coordinator();
+    let mut response = json!({
+        "room":{"id":"room-1","name":"Campaign","phase":"results"},
+        "ballot_generation":17,
+        "own_vote":"level1-02@rev",
+        "ballot":[
+            {"id":"level1-03","revision":"rev","display_name":"1-03","votes":0},
+            {"id":"level1-02","revision":"rev","display_name":"1-02","votes":2}
+        ]
+    });
+    menu.set_membership(&mut network, &response, "me");
+    assert_eq!(menu.ballot_generation, 17);
+    assert_eq!(menu.view.ballot[0].id, "level1-03@rev");
+    assert!(!menu.view.ballot[0].selected);
+    assert_eq!(menu.view.ballot[1].votes, 2);
+    assert!(menu.view.ballot[1].selected);
+    response["room"]["phase"] = json!("preparing");
+    menu.set_membership(&mut network, &response, "me");
+    assert_eq!(menu.ballot_generation, 0);
+    assert!(menu.view.ballot.is_empty());
+}
+
+#[test]
+fn invalid_ballot_does_not_expose_duplicate_maps_or_unbounded_results() {
+    let item = json!({"id":"level1-01","revision":"r","display_name":"1-01","votes":0});
+    let mut duplicate = item.clone();
+    duplicate["revision"] = json!("another-revision");
+    assert!(
+        room_ballot(&json!({"ballot_generation":1,"ballot":[item.clone(), duplicate]})).is_none()
+    );
+    assert!(room_ballot(&json!({"ballot_generation":0,"ballot":[item.clone()]})).is_none());
+    assert!(room_ballot(&json!({"ballot_generation":1,"ballot":vec![item;7]})).is_none());
+}
+
 fn coordinator() -> (MenuManager, NetworkManager) {
     let mut menu = MenuManager::new(PathBuf::from("build/menu-tests"));
     menu.view.open = true;
@@ -55,7 +91,7 @@ fn background_responses_keep_the_scheduled_poll_while_mutations_reconcile_immedi
 
     let scheduled_poll = menu.next_poll;
     assert!(scheduled_poll > Instant::now());
-    menu.update(&mut network);
+    menu.update(&mut network, false);
     assert!(
         menu.view.error.is_empty(),
         "an immediate poll retried directory/me while their first requests were pending"
@@ -168,7 +204,7 @@ fn expired_poll_skips_active_and_queued_background_requests() {
     assert!(menu.platform.is_pending("me"));
 
     menu.next_poll = Instant::now();
-    menu.update(&mut network);
+    menu.update(&mut network, false);
     let error = menu.view.error.clone();
     release_tx.send(()).unwrap();
     server.join().unwrap();
@@ -221,6 +257,136 @@ fn ready_intent_survives_other_room_responses_until_me_reconciles() {
 }
 
 #[test]
+fn joining_a_room_uses_the_server_ready_state_for_the_new_membership() {
+    let (mut menu, mut network) = coordinator();
+    menu.view.lobby.ready = false;
+    let joined = json!({
+        "room":{"id":"room-joined","name":"Race","phase":"waiting","players":2,"capacity":8},
+        "owner_id":"other-player",
+        "own_ready":true
+    });
+
+    menu.set_membership(&mut network, &joined, "join");
+
+    assert!(menu.view.lobby.ready);
+    assert_eq!(menu.room_id, "room-joined");
+}
+
+#[test]
+fn membership_projects_the_authoritative_lobby_roster() {
+    let (mut menu, mut network) = coordinator();
+    let response = json!({
+        "room":{"id":"room-1","name":"Race","phase":"waiting","players":3,"capacity":8},
+        "owner_id":"host-player",
+        "own_ready":false,
+        "members":[
+            {"player_id":"host-player","display_name":"Host Pilot","lobby_ready":true,"admitted":true},
+            {"player_id":"local-player","display_name":"Local Pilot","lobby_ready":false,"admitted":true},
+            {"player_id":"joining-player","display_name":"Joining Pilot","lobby_ready":false,"admitted":false}
+        ]
+    });
+
+    menu.set_membership(&mut network, &response, "join");
+
+    assert_eq!(menu.view.lobby.members.len(), 3);
+    assert!(menu.view.lobby.members[0].host);
+    assert!(menu.view.lobby.members[0].ready);
+    assert!(menu.view.lobby.members[1].local);
+    assert!(!menu.view.lobby.members[1].ready);
+    assert!(!menu.view.lobby.members[2].admitted);
+}
+
+#[test]
+fn malformed_roster_does_not_replace_the_last_valid_members() {
+    let previous = vec![LobbyMember {
+        display_name: "Existing Pilot".into(),
+        ready: true,
+        admitted: true,
+        ..LobbyMember::default()
+    }];
+    let (mut menu, mut network) = coordinator();
+    menu.room_id = "room-1".into();
+    menu.view.lobby.members = previous.clone();
+    let response = json!({
+        "room":{"id":"room-1","name":"Race","phase":"waiting","players":1,"capacity":8},
+        "owner_id":"host-player",
+        "members":[{"player_id":"host-player","display_name":"","lobby_ready":true,"admitted":true}]
+    });
+
+    menu.set_membership(&mut network, &response, "settings");
+
+    assert_eq!(menu.view.lobby.members, previous);
+}
+
+#[test]
+fn same_room_settings_response_preserves_a_pending_ready_choice() {
+    let (mut menu, mut network) = coordinator();
+    menu.room_id = "room-1".into();
+    menu.view.lobby.ready = true;
+    let settings = json!({
+        "room":{"id":"room-1","name":"Race","phase":"waiting","players":1,"capacity":8},
+        "owner_id":"local-player",
+        "own_ready":false
+    });
+
+    menu.set_membership(&mut network, &settings, "settings");
+
+    assert!(menu.view.lobby.ready);
+}
+
+#[test]
+fn one_life_race_status_keeps_the_current_spectator_target_visible() {
+    assert_eq!(
+        one_life_race_status(
+            "Spectating Pixelpilot · Player view · F Camera · R Next player",
+            true,
+            false
+        ),
+        Some("Spectating Pixelpilot · Player view · F Camera · R Next player".into())
+    );
+    assert_eq!(
+        one_life_race_status("Loading the selected map…", true, false),
+        Some("Eliminated · Waiting for the race camera".into())
+    );
+    assert_eq!(
+        one_life_race_status("", false, true),
+        Some("Finished · Waiting for the round to end.".into())
+    );
+}
+
+#[test]
+fn voting_status_shows_the_authoritative_phase_deadline() {
+    assert_eq!(
+        voting_status(true, 29.2),
+        "Vote for the next approved map · 30 s remaining"
+    );
+    assert_eq!(
+        voting_status(true, -5.0),
+        "Vote for the next approved map · 0 s remaining"
+    );
+    assert_eq!(
+        voting_status(false, 30.0),
+        "Vote for the next approved map · Synchronizing vote timer…"
+    );
+}
+
+#[test]
+fn racing_overlay_uses_only_native_time_or_actionable_status() {
+    assert_eq!(
+        racing_overlay_status(true, "Racing", Some(62.345)),
+        ("01:02.345".into(), true)
+    );
+    assert_eq!(
+        racing_overlay_status(true, "Loading remote cars", None),
+        (String::new(), false)
+    );
+    assert_eq!(
+        racing_overlay_status(true, "Waiting for the server to reset the car", Some(10.0)),
+        ("Respawning…".into(), false)
+    );
+}
+
+#[test]
 fn expired_session_revokes_content_and_lobby_state() {
     let (mut menu, mut network) = coordinator();
     menu.room_id = "room-1".into();
@@ -246,17 +412,26 @@ fn expired_session_revokes_content_and_lobby_state() {
 }
 
 #[test]
-fn integration_fault_closes_ui_and_blocks_queued_race_menu_reopening() {
+fn native_main_menu_queues_multiplayer_exit() {
+    let (mut menu, _) = coordinator();
+    menu.view.open = true;
+    menu.native.update(menu.view.clone());
+    menu.close_for_native_main_menu();
+    assert_eq!(
+        menu.native.take_actions(),
+        vec![Action::new(ActionKind::CloseMultiplayer)]
+    );
+}
+
+#[test]
+fn integration_fault_closes_ui_and_blocks_reopening() {
     let (mut menu, mut network) = coordinator();
-    menu.view.race_menu_open = true;
     menu.report_fault("Restart Neodash.");
     assert!(!menu.view.open);
     assert!(!menu.view.actions_available);
-    menu.view.race_menu_open = false;
-    menu.action(&mut network, Action::new(ActionKind::ToggleRaceMenu));
-    assert!(!menu.view.race_menu_open);
+    menu.action(&mut network, Action::new(ActionKind::OpenMultiplayer));
     assert!(!menu.on_event(Object(123), "Clicked"));
-    menu.update(&mut network);
+    menu.update(&mut network, false);
     assert_eq!(menu.view.error, "Restart Neodash.");
     assert!(!menu.view.open);
 }

@@ -1,13 +1,14 @@
 #![allow(clippy::collapsible_if, clippy::too_many_arguments)]
 
-use super::validation::valid_player_name_with_empty;
+use super::validation::{valid_camera_pose, valid_player_name_with_empty};
 use super::{
     is_newer_sequence, valid_appearance, valid_map_id, valid_player_name, valid_transform,
     valid_vehicle_animation, validate_endpoint,
 };
 use crate::protocol::{
-    self, CAR_BUMPS_ENABLED, CarBumpPacket, ClientTransformPacket, DEFAULT_RULES, PacketType,
-    PlayerPacket, SpawnGrantPacket, VALID_RULES_MASK, VehicleAnimation,
+    self, CAR_BUMPS_ENABLED, CameraPose, CarBumpPacket, ClientTransformPacket, DEFAULT_RULES,
+    PacketType, PlayerPacket, RemoteCrashPacket, SpawnGrantPacket, VALID_RULES_MASK,
+    VehicleAnimation,
 };
 use rusty_enet::{EventNoRef, Host, HostSettings, Packet, PacketKind, PeerID};
 use std::{
@@ -33,6 +34,7 @@ pub struct ApprovedMapMetadata {
     pub native_path: String,
     pub build_identifier: String,
     pub custom_content: bool,
+    pub local_campaign: bool,
     pub content_verified: bool,
     pub start_anchor_verified: bool,
     pub expected_start_present: bool,
@@ -70,11 +72,16 @@ pub struct NetworkManager {
     last_error: String,
     admission_token: String,
     managed_match: bool,
+    #[cfg(feature = "dev-tools")]
+    loopback_worker: bool,
     managed_state_seen: bool,
     match_phase: u8,
     match_mode: u8,
     round_id: u32,
     spawn_generation: u32,
+    terminal_players: HashMap<u32, u8>,
+    crashed_generations: HashMap<u32, u32>,
+    remote_crashes: Vec<RemoteCrashPacket>,
     match_deadline_ms: u64,
     race_start_ms: u64,
     clock_offset_ms: i64,
@@ -85,6 +92,7 @@ pub struct NetworkManager {
     spawn_grant: Option<SpawnGrantPacket>,
     approved_map: ApprovedMapMetadata,
     native_ready_sent: bool,
+    native_ready_round: u32,
     ready_intent: bool,
     clock_origin: Instant,
 }
@@ -116,11 +124,16 @@ impl Default for NetworkManager {
             last_error: String::new(),
             admission_token: String::new(),
             managed_match: false,
+            #[cfg(feature = "dev-tools")]
+            loopback_worker: false,
             managed_state_seen: false,
             match_phase: 0,
             match_mode: 0,
             round_id: 0,
             spawn_generation: 0,
+            terminal_players: HashMap::new(),
+            crashed_generations: HashMap::new(),
+            remote_crashes: Vec::new(),
             match_deadline_ms: 0,
             race_start_ms: 0,
             clock_offset_ms: 0,
@@ -131,6 +144,7 @@ impl Default for NetworkManager {
             spawn_grant: None,
             approved_map: ApprovedMapMetadata::default(),
             native_ready_sent: false,
+            native_ready_round: 0,
             ready_intent: false,
             clock_origin: Instant::now(),
         }
@@ -160,6 +174,10 @@ impl NetworkManager {
         self.bumps.clear();
         self.level_clock = None;
         self.managed_match = false;
+        #[cfg(feature = "dev-tools")]
+        {
+            self.loopback_worker = false;
+        }
         self.managed_state_seen = false;
         self.admission_token.clear();
         self.ready_intent = false;
@@ -170,6 +188,9 @@ impl NetworkManager {
         self.match_mode = 0;
         self.round_id = 0;
         self.spawn_generation = 0;
+        self.terminal_players.clear();
+        self.crashed_generations.clear();
+        self.remote_crashes.clear();
         self.match_deadline_ms = 0;
         self.race_start_ms = 0;
         self.clock_offset_ms = 0;
@@ -227,6 +248,10 @@ impl NetworkManager {
         self.display_name = display_name.into();
         self.admission_token = token.into();
         self.managed_match = !token.is_empty();
+        #[cfg(feature = "dev-tools")]
+        {
+            self.loopback_worker = addr.ip().is_loopback();
+        }
         self.started = Some(Instant::now());
         self.state = State::Connecting;
         true
@@ -380,6 +405,7 @@ impl NetworkManager {
                         self.roster.insert(id);
                     } else {
                         self.roster.remove(&id);
+                        self.crashed_generations.remove(&id);
                         self.names.remove(&id);
                         self.appearances.remove(&id);
                         if id != self.local_player_id {
@@ -418,6 +444,9 @@ impl NetworkManager {
                             self.match_mode = 0;
                             self.round_id = 0;
                             self.spawn_generation = 0;
+                            self.terminal_players.clear();
+                            self.crashed_generations.clear();
+                            self.remote_crashes.clear();
                             self.match_deadline_ms = 0;
                             self.race_start_ms = 0;
                             self.spawn_grant = None;
@@ -516,6 +545,11 @@ impl NetworkManager {
                         && deadline <= i64::MAX as u64
                         && race <= i64::MAX as u64
                     {
+                        if self.round_id != round {
+                            self.terminal_players.clear();
+                            self.crashed_generations.clear();
+                            self.remote_crashes.clear();
+                        }
                         if self.match_phase >= 3 && phase <= 2 {
                             // NativeNotReady can cancel an already-granted
                             // staging countdown. Never let EntityManager
@@ -549,24 +583,82 @@ impl NetworkManager {
                     }
                 }
             }
+            PacketType::PlayerLifecycle if ch == 1 && reliable && self.is_connected() => {
+                if let Some((id, round, _, event)) = protocol::decode_lifecycle(d)
+                    && self.managed_match
+                    && self.managed_state_seen
+                    && round == self.round_id
+                    && matches!(
+                        event,
+                        protocol::LIFECYCLE_ELIMINATED | protocol::LIFECYCLE_FINISHED
+                    )
+                    && (id == self.local_player_id || self.roster.contains(&id))
+                {
+                    self.terminal_players.insert(id, event);
+                    if id == self.local_player_id {
+                        self.spawn_grant = None;
+                        self.local_correction = None;
+                    } else {
+                        on_left(id);
+                    }
+                }
+            }
+            PacketType::RemoteCrash if ch == 1 && reliable && self.is_connected() => {
+                if let Some(crash) = RemoteCrashPacket::decode(d)
+                    && self.managed_match
+                    && self.managed_state_seen
+                    && self.match_phase == 5
+                    && crash.map_epoch == self.session_epoch
+                    && crash.round_id == self.round_id
+                    && crash.spawn_generation != 0
+                    && crash.player_id != self.local_player_id
+                    && self.roster.contains(&crash.player_id)
+                    && !self.terminal_players.contains_key(&crash.player_id)
+                    && !self.crashed_generation(crash.player_id, crash.spawn_generation)
+                    && valid_transform(
+                        crash.origin_x,
+                        crash.origin_y,
+                        crash.origin_z,
+                        crash.pos_x,
+                        crash.pos_y,
+                        crash.pos_z,
+                        crash.pitch,
+                        crash.yaw,
+                        crash.roll,
+                    )
+                {
+                    self.crashed_generations
+                        .insert(crash.player_id, crash.spawn_generation);
+                    if self.remote_crashes.len() < 32 {
+                        self.remote_crashes.push(crash);
+                    }
+                }
+            }
             PacketType::SpawnGrant if ch == 1 && self.is_connected() => {
                 if let Some(p) = SpawnGrantPacket::decode(d) {
                     if self.managed_match
                         && self.has_session
                         && !self.session_map.is_empty()
                         && self.native_ready_sent
+                        && !self.local_round_complete()
                         && p.player_id == self.local_player_id
                         && p.round_id == self.round_id
                         && p.map_epoch == self.session_epoch
                         && p.spawn_generation > self.spawn_generation
+                        && (!p.dev_teleport || self.dev_worker())
+                        && valid_transform(
+                            p.origin_x, p.origin_y, p.origin_z, p.pos_x, p.pos_y, p.pos_z, p.pitch,
+                            p.yaw, p.roll,
+                        )
                     {
                         self.spawn_generation = p.spawn_generation;
+                        self.local_correction = None;
                         self.spawn_grant = Some(p)
                     }
                 }
             }
             PacketType::ServerTransform if ch == 0 && self.is_connected() => {
-                if let Some(p) = PlayerPacket::decode(d) {
+                if let Some(mut p) = PlayerPacket::decode(d) {
                     if self.has_session
                         && !self.session_map.is_empty()
                         && p.map_epoch == self.session_epoch
@@ -581,6 +673,16 @@ impl NetworkManager {
                         && p.progress.is_finite()
                         && (p.progress == -1. || (0. ..=1.).contains(&p.progress))
                     {
+                        p.camera = p.camera.filter(|camera| {
+                            valid_camera_pose(
+                                camera,
+                                [p.origin_x, p.origin_y, p.origin_z],
+                                [p.pos_x, p.pos_y, p.pos_z],
+                            )
+                        });
+                        if self.terminal_players.contains_key(&p.player_id) {
+                            return;
+                        }
                         if p.player_id == self.local_player_id {
                             if reliable
                                 && (!self.managed_match
@@ -589,7 +691,10 @@ impl NetworkManager {
                             {
                                 self.local_correction = Some(p)
                             }
-                        } else if !self.managed_match || p.round_id == self.round_id {
+                        } else if !self.managed_match
+                            || (p.round_id == self.round_id
+                                && !self.crashed_generation(p.player_id, p.spawn_generation))
+                        {
                             on_remote(&p)
                         }
                     }
@@ -667,11 +772,37 @@ impl NetworkManager {
         true
     }
     pub fn request_retry(&mut self) {
+        if self.is_one_life_match() || self.local_round_complete() {
+            return;
+        }
         let _ = self.action(
             PacketType::Retry,
             self.spawn_generation,
             "Could not request retry.",
         );
+    }
+
+    pub(crate) fn dev_worker(&self) -> bool {
+        #[cfg(feature = "dev-tools")]
+        {
+            self.loopback_worker && self.managed_match && self.is_connected()
+        }
+        #[cfg(not(feature = "dev-tools"))]
+        false
+    }
+
+    #[cfg(feature = "dev-tools")]
+    pub fn request_dev_teleport(&mut self, target: u32) -> bool {
+        if !self.dev_worker() || !self.start_allowed() || !self.roster.contains(&target) {
+            return false;
+        }
+        let request = protocol::DevTeleportRequest {
+            map_epoch: self.session_epoch,
+            round_id: self.round_id,
+            spawn_generation: self.spawn_generation,
+            target,
+        };
+        self.send_reliable(request.encode(), "Could not request developer teleport.")
     }
     pub fn report_finish(&mut self) {
         if self.approved_map.finish_hook_supported {
@@ -682,12 +813,15 @@ impl NetworkManager {
             );
         }
     }
-    pub fn report_death(&mut self) {
-        let _ = self.action(
+    pub fn report_death(&mut self) -> bool {
+        if self.local_round_complete() || self.match_phase != 5 || self.spawn_generation == 0 {
+            return false;
+        }
+        self.action(
             PacketType::Death,
             self.spawn_generation,
             "Could not report death.",
-        );
+        )
     }
     pub fn send_local_transform(
         &mut self,
@@ -703,6 +837,26 @@ impl NetworkManager {
         roll: f32,
         progress: f32,
         animation: VehicleAnimation,
+    ) {
+        self.send_transform_with_camera(
+            epoch, ox, oy, oz, x, y, z, pitch, yaw, roll, progress, animation, None,
+        );
+    }
+    pub fn send_transform_with_camera(
+        &mut self,
+        epoch: u32,
+        ox: i32,
+        oy: i32,
+        oz: i32,
+        x: f32,
+        y: f32,
+        z: f32,
+        pitch: f32,
+        yaw: f32,
+        roll: f32,
+        progress: f32,
+        animation: VehicleAnimation,
+        camera: Option<CameraPose>,
     ) {
         if !self.has_session()
             || self.session_map.is_empty()
@@ -742,11 +896,20 @@ impl NetworkManager {
             } else {
                 0
             },
+            camera: camera.filter(|camera| valid_camera_pose(camera, [ox, oy, oz], [x, y, z])),
         };
         self.send(0, packet.encode(), false, "Could not send transform.");
     }
     pub fn take_local_correction(&mut self) -> Option<PlayerPacket> {
         self.local_correction.take()
+    }
+    fn crashed_generation(&self, id: u32, generation: u32) -> bool {
+        self.crashed_generations.get(&id).is_some_and(|&crashed| {
+            generation == crashed || !is_newer_sequence(generation, crashed)
+        })
+    }
+    pub fn take_remote_crashes(&mut self) -> Vec<RemoteCrashPacket> {
+        std::mem::take(&mut self.remote_crashes)
     }
     pub fn take_spawn_grant(&mut self) -> Option<SpawnGrantPacket> {
         self.spawn_grant.take()
@@ -784,13 +947,14 @@ impl NetworkManager {
     fn native_ready_prerequisites_met(&self) -> bool {
         self.managed_match
             && self.ready_intent
-            && !self.native_ready_sent
+            && (!self.native_ready_sent || self.native_ready_round != self.round_id)
+            && !self.local_round_complete()
             && self.is_connected()
-            // Go accepts Ready only in its named waiting (0) or loading (2)
-            // phases. `managed_state_seen` distinguishes an authoritative
-            // waiting packet from this manager's default phase zero.
+            // The worker grants a late arrival only after native readiness
+            // for the current round. A map or round change invalidates that proof.
             && self.managed_state_seen
-            && matches!(self.match_phase, 0 | 2)
+            && matches!(self.match_phase, 0 | 2..=5)
+            && (self.match_phase <= 2 || self.spawn_generation == 0)
             && !self.session_map.is_empty()
             && self.approved_map.id == self.session_map
             && self.approved_map.content_verified
@@ -805,6 +969,7 @@ impl NetworkManager {
             return false;
         }
         self.native_ready_sent = true;
+        self.native_ready_round = self.round_id;
         true
     }
     pub fn get_player_name(&self, id: u32) -> String {
@@ -858,7 +1023,7 @@ impl NetworkManager {
         self.has_session() && self.host_id == self.local_player_id
     }
     pub fn is_deleter_enabled(&self) -> bool {
-        self.rules & 1 != 0
+        self.rules & protocol::DELETER_ENABLED != 0
     }
     pub fn is_timer_enabled(&self) -> bool {
         self.rules & 2 != 0
@@ -890,6 +1055,12 @@ impl NetworkManager {
     pub fn is_one_life_match(&self) -> bool {
         self.match_mode == 1
     }
+    pub fn is_eliminated(&self) -> bool {
+        self.terminal_players.get(&self.local_player_id) == Some(&protocol::LIFECYCLE_ELIMINATED)
+    }
+    pub fn local_round_complete(&self) -> bool {
+        self.terminal_players.contains_key(&self.local_player_id)
+    }
     pub fn round_id(&self) -> u32 {
         self.round_id
     }
@@ -908,6 +1079,7 @@ impl NetworkManager {
         self.managed_match
             && self.match_phase == 5
             && self.spawn_generation != 0
+            && !self.local_round_complete()
             && self.native_ready_sent
             && self.clock_ready()
     }
@@ -935,6 +1107,11 @@ impl crate::game::NetworkPort for NetworkManager {
             |packet| packets.push(*packet),
             |player_id| departed.push(player_id),
         );
+        packets.retain(|packet| {
+            self.roster.contains(&packet.player_id)
+                && !self.terminal_players.contains_key(&packet.player_id)
+                && !self.crashed_generation(packet.player_id, packet.spawn_generation)
+        });
         (packets, departed)
     }
     fn connected(&self) -> bool {
@@ -945,6 +1122,9 @@ impl crate::game::NetworkPort for NetworkManager {
     }
     fn managed_match(&self) -> bool {
         self.is_managed_match()
+    }
+    fn match_phase(&self) -> u8 {
+        self.match_phase()
     }
     fn host(&self) -> bool {
         self.is_host()
@@ -964,6 +1144,7 @@ impl crate::game::NetworkPort for NetworkManager {
             native_id: map.native_id.clone(),
             native_path: map.native_path.clone(),
             custom_content: map.custom_content,
+            local_campaign: map.local_campaign,
             content_verified: map.content_verified,
             expected_start_present: map.expected_start_present,
             expected_start: map.expected_start_present.then_some(Anchor {
@@ -1027,8 +1208,9 @@ impl crate::game::NetworkPort for NetworkManager {
         pose: crate::game::Pose,
         progress: f32,
         animation: VehicleAnimation,
+        camera: Option<CameraPose>,
     ) {
-        self.send_local_transform(
+        self.send_transform_with_camera(
             epoch,
             origin[0],
             origin[1],
@@ -1041,6 +1223,7 @@ impl crate::game::NetworkPort for NetworkManager {
             pose.rotation.z,
             progress,
             animation,
+            camera,
         )
     }
     fn select_map(&mut self, id: String) {
@@ -1058,7 +1241,7 @@ impl crate::game::NetworkPort for NetworkManager {
     fn request_retry(&mut self) {
         self.request_retry()
     }
-    fn report_death(&mut self) {
+    fn report_death(&mut self) -> bool {
         self.report_death()
     }
     fn report_finish(&mut self) {
