@@ -46,7 +46,7 @@ pub struct WorkerConfig {
 #[derive(Clone, Debug)]
 pub enum WorkerCommand {
     Prepare,
-    Start,
+    Start(Vec<String>),
     CancelStart,
     /// Removes the exact admitted identity after HTTP leave/logout.
     RemovePlayer(String),
@@ -228,7 +228,7 @@ impl ManagedWorker {
         for command in commands {
             match command {
                 WorkerCommand::Prepare => self.runtime.queue(Command::Prepare),
-                WorkerCommand::Start => self.runtime.queue(Command::Start),
+                WorkerCommand::Start(racers) => self.runtime.queue(Command::Start(racers)),
                 WorkerCommand::CancelStart => self.runtime.queue(Command::CancelStart),
                 WorkerCommand::RemovePlayer(identity) => {
                     if let Some(player_id) = self.runtime.player_id_for_identity(&identity) {
@@ -241,8 +241,8 @@ impl ManagedWorker {
                     }
                     if let Some(player_id) = self.transport.player_id_for_identity(&identity) {
                         self.transport.disconnect_player(player_id);
-                        self.runtime.queue(Command::Leave);
                     }
+                    self.runtime.queue(Command::Leave(identity));
                 }
                 WorkerCommand::SetNextMap(config) => {
                     let _ = self.runtime.set_next_map(config);
@@ -774,28 +774,40 @@ impl ManagedWorker {
     fn send_spawn(&mut self, grant: wire::SpawnGrantPacket) {
         // Seed the authoritative starting pose, but a finish still requires a
         // later accepted transform (enforced by MovementAuthority).
-        let _ = self.movement.seed_spawn(
-            grant.player_id,
-            wire::ClientTransformPacket {
-                map_epoch: grant.map_epoch,
-                round_id: grant.round_id,
-                spawn_generation: grant.spawn_generation,
-                origin_x: grant.origin_x,
-                origin_y: grant.origin_y,
-                origin_z: grant.origin_z,
-                pos_x: grant.pos_x,
-                pos_y: grant.pos_y,
-                pos_z: grant.pos_z,
-                pitch: grant.pitch,
-                yaw: grant.yaw,
-                roll: grant.roll,
-                ..wire::ClientTransformPacket::default()
-            },
-            self.transport.now_ms(),
-        );
+        let seed = wire::ClientTransformPacket {
+            map_epoch: grant.map_epoch,
+            round_id: grant.round_id,
+            spawn_generation: grant.spawn_generation,
+            origin_x: grant.origin_x,
+            origin_y: grant.origin_y,
+            origin_z: grant.origin_z,
+            pos_x: grant.pos_x,
+            pos_y: grant.pos_y,
+            pos_z: grant.pos_z,
+            pitch: grant.pitch,
+            yaw: grant.yaw,
+            roll: grant.roll,
+            progress: -1.0,
+            ..wire::ClientTransformPacket::default()
+        };
+        let _ = self
+            .movement
+            .seed_spawn(grant.player_id, seed, self.transport.now_ms());
         let _ = self
             .transport
             .send_reliable(grant.player_id, grant.encode());
+        if self.runtime.state().phase == MatchPhase::Racing {
+            let snapshot = grant.encode();
+            let observers = self
+                .transport
+                .players()
+                .map(|(id, _)| id)
+                .filter(|&id| id != grant.player_id)
+                .collect::<Vec<_>>();
+            for id in observers {
+                let _ = self.transport.send_reliable(id, snapshot.clone());
+            }
+        }
     }
 
     fn broadcast_lifecycle(&mut self, player_id: u32, event: u8) {

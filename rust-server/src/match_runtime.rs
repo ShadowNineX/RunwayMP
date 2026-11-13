@@ -112,12 +112,12 @@ pub struct PlayerState {
     crash_reported: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Prepare,
-    Start,
+    Start(Vec<String>),
     CancelStart,
-    Leave,
+    Leave(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -146,7 +146,7 @@ pub struct MatchRuntime {
     players: HashMap<u32, PlayerState>,
     commands: VecDeque<Command>,
     pending_map: Option<MatchConfig>,
-    start_requested: bool,
+    start_roster: Option<Vec<String>>,
     map_changed: bool,
 }
 
@@ -162,7 +162,7 @@ impl MatchRuntime {
             players: HashMap::new(),
             commands: VecDeque::new(),
             pending_map: None,
-            start_requested: false,
+            start_roster: None,
             map_changed: false,
         })
     }
@@ -208,7 +208,9 @@ impl MatchRuntime {
                 return false;
             }
             player.connected = true;
-            if matches!(self.phase, MatchPhase::Waiting | MatchPhase::Loading) {
+            if matches!(self.phase, MatchPhase::Waiting | MatchPhase::Loading)
+                || (self.phase == MatchPhase::Staging && self.start_roster.is_some())
+            {
                 player.waiting_next = false;
                 player.ready = false;
             }
@@ -363,7 +365,6 @@ impl MatchRuntime {
                 player.ready = false;
                 self.phase = MatchPhase::Waiting;
                 self.deadline_ms = None;
-                self.start_requested = self.config.manual_start;
                 true
             }
             MatchPhase::Racing => {
@@ -468,7 +469,7 @@ impl MatchRuntime {
         if can_apply_map && self.pending_map.is_some() {
             self.config = self.pending_map.take().expect("checked pending map");
             self.phase = MatchPhase::Waiting;
-            self.start_requested = false;
+            self.start_roster = None;
             self.deadline_ms = None;
             self.race_started_ms = None;
             self.players.retain(|_, player| player.connected);
@@ -496,13 +497,20 @@ impl MatchRuntime {
                     self.phase = MatchPhase::Loading;
                     changed = true;
                 }
-                Command::Start
-                    if matches!(self.phase, MatchPhase::Waiting | MatchPhase::Loading) =>
+                Command::Start(roster)
+                    if matches!(self.phase, MatchPhase::Waiting | MatchPhase::Loading)
+                        && !roster.is_empty()
+                        && roster.len() <= self.config.max_players =>
                 {
-                    self.start_requested = true
+                    self.start_roster = Some(roster)
                 }
-                Command::CancelStart | Command::Leave => {
-                    self.start_requested = false;
+                Command::Leave(identity) => {
+                    if let Some(roster) = &mut self.start_roster {
+                        roster.retain(|racer| racer != &identity);
+                    }
+                }
+                Command::CancelStart => {
+                    self.start_roster = None;
                     if self.config.manual_start && self.phase == MatchPhase::Loading {
                         self.phase = MatchPhase::Waiting;
                         changed = true;
@@ -512,7 +520,7 @@ impl MatchRuntime {
             }
         }
         if self.phase == MatchPhase::Waiting
-            && ((self.config.manual_start && self.start_requested)
+            && ((self.config.manual_start && self.start_roster.is_some())
                 || (!self.config.manual_start
                     && self.connected_racers() >= self.config.min_players))
         {
@@ -524,11 +532,11 @@ impl MatchRuntime {
             && self.connected_racers() < self.config.min_players
         {
             self.phase = MatchPhase::Waiting;
-            self.start_requested = false;
+            self.start_roster = None;
             changed = true;
         }
         if self.phase == MatchPhase::Loading
-            && (!self.config.manual_start || self.start_requested)
+            && (!self.config.manual_start || self.start_roster.is_some())
             && self.ready_to_start()
         {
             self.begin_staging(now_ms);
@@ -549,6 +557,7 @@ impl MatchRuntime {
                 };
             }
             self.phase = MatchPhase::Racing;
+            self.start_roster = None;
             self.deadline_ms = Some(now_ms.saturating_add(self.config.race_limit_ms));
             self.race_started_ms = Some(now_ms);
             return TickResult {
@@ -603,7 +612,6 @@ impl MatchRuntime {
 
     fn begin_staging(&mut self, now_ms: u64) {
         self.phase = MatchPhase::Staging;
-        self.start_requested = false;
         self.deadline_ms = Some(now_ms.saturating_add(3_000));
         self.round_id = self.round_id.wrapping_add(1).max(1);
         for player in self.players.values_mut() {
@@ -621,6 +629,23 @@ impl MatchRuntime {
         }
     }
     fn ready_to_start(&self) -> bool {
+        if self.config.manual_start {
+            let Some(roster) = &self.start_roster else {
+                return false;
+            };
+            if roster.len() < self.config.min_players
+                || roster.iter().any(|identity| {
+                    !self.players.values().any(|player| {
+                        &player.steam_id == identity
+                            && player.connected
+                            && player.ready
+                            && !player.waiting_next
+                    })
+                })
+            {
+                return false;
+            }
+        }
         let mut count = 0;
         for player in self.players.values() {
             if !player.connected || player.waiting_next {

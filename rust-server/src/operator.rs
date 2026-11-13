@@ -296,7 +296,7 @@ impl Workers for WorkerPool {
     fn command(&mut self, room_id: &str, command: WorkerCommand) -> Result<(), String> {
         let worker = self.workers.get(room_id).ok_or("room worker unavailable")?;
         let command = match command {
-            WorkerCommand::Start { .. } => RaceCommand::Start,
+            WorkerCommand::Start { racers, .. } => RaceCommand::Start(racers),
             WorkerCommand::CancelStart { .. } => RaceCommand::CancelStart,
             WorkerCommand::Leave { player_id } => RaceCommand::RemovePlayer(player_id),
             WorkerCommand::Settings { settings } => {

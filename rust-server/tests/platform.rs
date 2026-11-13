@@ -76,6 +76,11 @@ fn retry_host_can_start_without_human_ready_after_minimum_admission() {
         .clone();
     assert!(members.iter().all(|member| member["admitted"] == false));
     platform.mark_connected(&id, "host");
+    assert_eq!(platform.me("host").unwrap()["can_start"], false);
+    assert_eq!(platform.start("host", &id).unwrap_err().status, 409);
+    let guest_claims = platform.reservation_claims(&id, "guest").unwrap();
+    platform.confirm_admission(&guest_claims).unwrap();
+    platform.mark_connected(&id, "guest");
     let lobby = platform.me("host").unwrap();
     assert_eq!(lobby["can_start"], true);
     assert_eq!(lobby["own_ready"], false);

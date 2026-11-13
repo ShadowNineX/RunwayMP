@@ -101,6 +101,19 @@ fn manual_retry_requested(one_life: bool, restart_input: bool) -> bool {
     !one_life && restart_input
 }
 
+fn remote_packet_advances(incoming: &RemotePacket, current: &RemotePacket) -> bool {
+    if incoming.round_id != current.round_id {
+        return incoming.round_id > current.round_id;
+    }
+    if incoming.spawn_generation != current.spawn_generation {
+        return crate::network::is_newer_sequence(
+            incoming.spawn_generation,
+            current.spawn_generation,
+        );
+    }
+    incoming.is_newer_than(current.sequence)
+}
+
 fn offset_deleter_curve(
     times: &mut [f32],
     positions: &mut [f32],
@@ -298,6 +311,7 @@ pub trait NetworkPort {
 #[derive(Clone, Copy, Debug)]
 struct RemoteActor {
     object: Object,
+    animation: VehicleAnimation,
     collision_enabled: bool,
     collision_configured: bool,
     next_collision_attempt: Instant,
@@ -414,6 +428,7 @@ pub struct EntityManager {
     local_collision: LocalCollisionSettings,
     bump_allowance: f32,
     last_visual_update: Option<Instant>,
+    next_remote_hud_update: Option<Instant>,
     bump_needs_rearm: bool,
     bump_ready_after: Instant,
     discard_local_correction: bool,
@@ -510,6 +525,7 @@ impl Default for EntityManager {
             local_collision: LocalCollisionSettings::default(),
             bump_allowance: 300.0,
             last_visual_update: None,
+            next_remote_hud_update: None,
             bump_needs_rearm: true,
             bump_ready_after: Instant::now(),
             discard_local_correction: false,
@@ -912,6 +928,7 @@ impl EntityManager {
         self.ghost_manager = Object::default();
         self.last_appearance_capture = None;
         self.last_visual_update = None;
+        self.next_remote_hud_update = None;
         self.last_send = None;
         self.last_lifetime_refresh = None;
         self.shared_level_seconds = -1.0;
@@ -1148,8 +1165,12 @@ impl EntityManager {
             return;
         }
         match self.remotes.get_mut(&converted.player_id) {
-            Some(state) if !converted.is_newer_than(state.packet.sequence) => {}
+            Some(state) if !remote_packet_advances(&converted, &state.packet) => {}
             Some(state) => {
+                if converted.spawn_generation != state.packet.spawn_generation {
+                    state.contact.reset();
+                    state.wheel_contact.reset();
+                }
                 state.packet = converted;
                 state.last_received = received;
                 state.motion.push(&packet, motion_time);
@@ -1435,6 +1456,9 @@ impl EntityManager {
         bump_ready: bool,
         visual_delta: f32,
     ) {
+        if self.remotes.is_empty() {
+            return;
+        }
         self.resolve_ghost_class();
         self.resolve_ghost_manager();
         if self
@@ -1457,10 +1481,18 @@ impl EntityManager {
         if refresh_lifetime {
             self.last_lifetime_refresh = Some(now);
         }
-        let local_wheels = capture_wheels(self.local_car);
-        let local_velocities = local_wheels
-            .as_ref()
-            .and_then(|wheels| wheel_velocities(self.local_car, wheels));
+        let local_absolute = if bump_ready {
+            self.local_car
+                .call("K2_GetActorLocation", &[], "ReturnValue")
+                .and_then(|value| value.vec3())
+                .map(|position| {
+                    std::array::from_fn(|i| f64::from(position[i]) + f64::from(origin[i]))
+                })
+                .unwrap_or([f64::NAN; 3])
+        } else {
+            [f64::NAN; 3]
+        };
+        let mut local_contact = None;
         let mut wheel_delta = [0.0f32; 3];
         for (&id, state) in &mut self.remotes {
             let pose = state.motion.sample(motion_time);
@@ -1476,6 +1508,7 @@ impl EntityManager {
             ];
             let actor = self.actors.entry(id).or_insert_with(|| RemoteActor {
                 object: Object::default(),
+                animation: VehicleAnimation::default(),
                 collision_enabled: false,
                 collision_configured: false,
                 next_collision_attempt: now,
@@ -1525,11 +1558,13 @@ impl EntityManager {
                     let _ = candidate
                         .invoke("SetLifeSpan", &[Arg::float("InLifespan", GHOST_LIFETIME)]);
                     actor.object = candidate;
+                    actor.animation = VehicleAnimation::default();
                     log(&format!("Created remote car for player {id}."));
                     actor.collision_enabled = false;
                     actor.collision_configured = false;
                     actor.next_collision_attempt = now;
                     state.next_identity_refresh = now;
+                    state.display_name.clear();
                     state.appearance_applied = false;
                     state.appearance_attempts = 0;
                     state.next_appearance_attempt = now;
@@ -1548,21 +1583,11 @@ impl EntityManager {
                     .object
                     .invoke("SetLifeSpan", &[Arg::float("InLifespan", GHOST_LIFETIME)]);
             }
-            if !actor.collision_configured && now >= actor.next_collision_attempt {
+            if bump_ready && !actor.collision_configured && now >= actor.next_collision_attempt {
                 actor.next_collision_attempt = now + Duration::from_secs(1);
                 actor.collision_configured =
                     configure_remote_collision(actor.object, self.local_car);
             }
-            let local_position = self
-                .local_car
-                .call("K2_GetActorLocation", &[], "ReturnValue")
-                .and_then(|value| value.vec3())
-                .unwrap_or([f32::NAN; 3]);
-            let local_absolute = [
-                f64::from(local_position[0]) + f64::from(origin[0]),
-                f64::from(local_position[1]) + f64::from(origin[1]),
-                f64::from(local_position[2]) + f64::from(origin[2]),
-            ];
             let remote_absolute = pose.position;
             let contact_enabled = state.contact.update(
                 remote_absolute,
@@ -1629,10 +1654,19 @@ impl EntityManager {
                     state.contact.reset();
                 }
             }
-            apply_animation(actor.object, pose.animation, visual_delta);
+            apply_animation(
+                actor.object,
+                pose.animation,
+                visual_delta,
+                &mut actor.animation,
+            );
             if actor.collision_enabled {
-                if let (Some(local_wheels), Some(velocities), Some(remote_wheels)) =
-                    (local_wheels, local_velocities, capture_wheels(actor.object))
+                let local = local_contact.get_or_insert_with(|| {
+                    let wheels = capture_wheels(self.local_car)?;
+                    Some((wheels, wheel_velocities(self.local_car, &wheels)?))
+                });
+                if let (Some((local_wheels, velocities)), Some(remote_wheels)) =
+                    (*local, capture_wheels(actor.object))
                 {
                     let contact = state.wheel_contact.update_with_velocities(
                         local_wheels,
@@ -1653,9 +1687,10 @@ impl EntityManager {
                 state.wheel_contact.reset();
             }
             if now >= state.next_identity_refresh {
-                state.display_name = net.player_name(id);
+                let name = net.player_name(id);
                 state.next_identity_refresh = now + DISCOVERY_INTERVAL;
-                if !state.display_name.is_empty() {
+                if !name.is_empty() && state.display_name != name {
+                    state.display_name = name;
                     let _ = actor.object.set(
                         "PlayerDisplayName",
                         Value::String(state.display_name.clone()),
@@ -1742,27 +1777,19 @@ impl EntityManager {
         }
     }
 
-    fn update_remote_hud(&mut self) {
-        let visible: Vec<_> = self
-            .remotes
-            .iter()
-            .map(|(&id, state)| {
-                (
-                    id,
-                    state
-                        .motion
-                        .sample(
-                            Instant::now()
-                                .duration_since(self.motion_origin)
-                                .as_secs_f64(),
-                        )
-                        .progress,
-                    state.display_name.clone(),
-                )
-            })
-            .collect();
-        for (id, progress, name) in visible {
-            self.hud.update(self.world, id, progress, &name);
+    fn update_remote_hud(&mut self, now: Instant) {
+        if self.next_remote_hud_update.is_some_and(|next| now < next) {
+            return;
+        }
+        self.next_remote_hud_update = Some(now + Duration::from_millis(50));
+        let time = now.duration_since(self.motion_origin).as_secs_f64();
+        for (&id, state) in &self.remotes {
+            self.hud.update(
+                self.world,
+                id,
+                state.motion.sample(time).progress,
+                &state.display_name,
+            );
         }
     }
 
@@ -2318,20 +2345,12 @@ impl EntityManager {
             return false;
         }
         self.next_main_menu_probe = Some(now + DISCOVERY_INTERVAL);
-        let hud = self
-            .controller
-            .call("GetHUD", &[], "ReturnValue")
-            .and_then(|value| value.object())
-            .unwrap_or_default();
-        if hud.world() != self.world || hud.class_name() != "HUD_MainMenu_C" {
+        let hud = find_first("HUD_MainMenu_C");
+        if !hud.valid() || hud.world() != self.world {
             return false;
         }
         let menu = hud.get_object("activeMenuWidget");
-        menu.class_name() == "mainMenuWidget_C"
-            && menu
-                .call("IsInViewport", &[], "ReturnValue")
-                .and_then(|value| value.boolean())
-                == Some(true)
+        menu.valid() && menu.get_object("settings").valid()
     }
 
     // Let Neodash handle its pause widget and input. Clear only the engine's
@@ -2394,7 +2413,11 @@ impl EntityManager {
         if !map.content_verified || map.native_id.is_empty() || map.native_path.is_empty() {
             return self.travel_blocker("Waiting for the installed level to pass verification");
         }
-        if self.game_instance.get_bool("isLoadingLevel") == Some(true) {
+        let returning_to_menu = self.return_to_menu_epoch == Some(self.epoch);
+        if returning_to_menu && self.game_mode.class_name() == "GameModeSinglePlayer_C" {
+            self.resume_managed_world();
+        }
+        if !returning_to_menu && self.game_instance.get_bool("isLoadingLevel") == Some(true) {
             return LOADING_SELECTED_MAP;
         }
         let target = format!("{}:{}", map.native_id, map.content_hash);
@@ -2418,10 +2441,11 @@ impl EntityManager {
         self.next_managed_travel_attempt = Some(now + Duration::from_secs(3));
         let gameplay_mode = self.game_mode.class_name() == "GameModeSinglePlayer_C";
         let on_track = self.local_car.valid() && self.local_car.world() == self.world;
-        if self.return_to_menu_epoch == Some(self.epoch) && on_track {
-            return self.travel_blocker("Waiting for Neodash to return to its main menu");
-        }
-        if gameplay_mode && on_track {
+        if returning_to_menu {
+            if !self.reached_native_main_menu(now) {
+                return self.travel_blocker("Waiting for Neodash to return to its main menu");
+            }
+        } else if gameplay_mode && on_track {
             // Use the same native entry route as the campaign picker. Starting
             // from the old race can retain its pawn and level actors while the
             // streaming loader is replacing the track.
@@ -2429,6 +2453,8 @@ impl EntityManager {
                 self.return_to_menu_epoch = Some(self.epoch);
             }
             return self.travel_blocker("Waiting for Neodash to return to its main menu");
+        } else if !self.reached_native_main_menu(now) {
+            return self.travel_blocker("Waiting for Neodash's main menu to become ready");
         }
         self.return_to_menu_epoch = None;
         // The cooked campaign button calls the map loader already placed in
@@ -2542,7 +2568,12 @@ impl EntityManager {
             );
         }
         self.last_travel_blocker = "";
-        log(&format!("Requested native map: {}", map.native_id));
+        log(&format!(
+            "Requested native map: {} (pid {}, epoch {}).",
+            map.native_id,
+            std::process::id(),
+            self.epoch
+        ));
         LOADING_SELECTED_MAP
     }
 
@@ -2739,7 +2770,7 @@ impl EntityManager {
             if died && !self.reported_death {
                 self.reported_death = net.report_death();
             }
-            if manual_retry_requested(self.one_life_match, restart_input) {
+            if !died && manual_retry_requested(self.one_life_match, restart_input) {
                 net.request_retry();
                 self.retry_requested = Some(now);
                 self.discard_local_correction = true;
@@ -2965,7 +2996,7 @@ impl EntityManager {
             self.update_managed_input(net);
             let visual_delta = visual_delta_since(&mut self.last_visual_update, now);
             self.update_ghosts(net, now, false, visual_delta);
-            self.update_remote_hud();
+            self.update_remote_hud(now);
             if !self.update_spectator(net, restart_input, toggle_view, now, visual_delta) {
                 self.status("Waiting for the round to end");
             }
@@ -3094,7 +3125,7 @@ impl EntityManager {
             }
         }
         self.update_ghosts(net, now, bump_ready, visual_delta);
-        self.update_remote_hud();
+        self.update_remote_hud(now);
         if self
             .last_send
             .is_none_or(|last| now.duration_since(last) >= SEND_INTERVAL)

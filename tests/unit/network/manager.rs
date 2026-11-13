@@ -71,6 +71,44 @@ fn managed_session() -> NetworkManager {
 }
 
 #[test]
+fn reliable_peer_spawn_is_a_remote_snapshot_and_never_grants_local_driving() {
+    let mut network = managed_session();
+    network.match_phase = 5;
+    network.round_id = 3;
+    network.roster.insert(8);
+    network.crashed_generations.insert(8, 1);
+    let mut snapshots = Vec::new();
+    let mut remote = |packet: &PlayerPacket| snapshots.push(*packet);
+    let mut left = ignore_left;
+    let grant = SpawnGrantPacket {
+        player_id: 8,
+        round_id: 3,
+        map_epoch: 41,
+        spawn_generation: 2,
+        pos_x: 80.0,
+        ..Default::default()
+    };
+    network.handle_packet(1, &grant.encode(), false, &mut remote, &mut left);
+    network.handle_packet(
+        1,
+        &SpawnGrantPacket {
+            spawn_generation: 1,
+            ..grant
+        }
+        .encode(),
+        true,
+        &mut remote,
+        &mut left,
+    );
+    network.handle_packet(1, &grant.encode(), true, &mut remote, &mut left);
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].spawn_generation, 2);
+    assert_eq!(snapshots[0].pos_x, 80.0);
+    assert!(network.take_spawn_grant().is_none());
+    assert_eq!(network.spawn_generation(), 0);
+}
+
+#[test]
 fn car_bump_clock_age_and_future_gates_match_relay_policy() {
     let mut network = NetworkManager::new();
     network.state = State::Connected;

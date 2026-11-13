@@ -802,6 +802,65 @@ fn main() {
         host_saw_late_joiner,
         "original racer receives the late joiner's transform",
     );
+    send_spawn_pose(&mut host, host_grant);
+    send_spawn_pose(&mut guest, guest_grant);
+    for _ in 0..100 {
+        advance_three(&mut host, &mut guest, &mut late_joiner);
+    }
+    let rejected_pose = SpawnGrantPacket {
+        pos_x: 100_000.,
+        ..host_grant
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut correction = None;
+    let mut next_report = Instant::now();
+    while correction.is_none() && Instant::now() < deadline {
+        if Instant::now() >= next_report {
+            send_spawn_pose(&mut host, rejected_pose);
+            next_report = Instant::now() + Duration::from_millis(50);
+        }
+        advance_three(&mut host, &mut guest, &mut late_joiner);
+        correction = host.take_local_correction();
+    }
+    require(correction.is_some(), "managed authoritative correction");
+
+    require(host.report_death(), "Retry reports a native death");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut guest_saw_respawn, mut late_saw_respawn) = (false, false);
+    let is_retry_spawn = |packet: &runwaymp::protocol::PlayerPacket| {
+        packet.player_id == host_grant.player_id
+            && packet.spawn_generation == host_grant.spawn_generation + 1
+            && packet.sequence == 0
+    };
+    while !(guest_saw_respawn && late_saw_respawn) && Instant::now() < deadline {
+        host.update(|_| {}, |_| {});
+        guest.update(|packet| guest_saw_respawn |= is_retry_spawn(packet), |_| {});
+        late_joiner.update(|packet| late_saw_respawn |= is_retry_spawn(packet), |_| {});
+        thread::sleep(STEP);
+    }
+    require(
+        guest_saw_respawn && late_saw_respawn,
+        "both observers receive the new life before the retrying client sends a transform",
+    );
+    require(
+        host.spawn_generation() == host_grant.spawn_generation + 1
+            && guest.spawn_generation() == guest_grant.spawn_generation
+            && late_joiner.spawn_generation() == late_grant.spawn_generation,
+        "only the crashed racer receives new driving authority",
+    );
+    let crashes = guest.take_remote_crashes();
+    require(
+        crashes.len() == 1
+            && crashes[0].player_id == host_grant.player_id
+            && crashes[0].spawn_generation == host_grant.spawn_generation,
+        "Retry broadcasts the old life crash before spawning the new life",
+    );
+    require(
+        guest.match_phase() == 5
+            && !guest.local_round_complete()
+            && guest.take_spawn_grant().is_none(),
+        "a remote crash does not interrupt the other racer's life",
+    );
     let leave = platform_request(
         &fixture,
         "DELETE",
@@ -819,52 +878,6 @@ fn main() {
         &mut guest,
         "both original racers observe the late joiner leave",
         |host, guest| host.get_player_count() == 2 && guest.get_player_count() == 2,
-    );
-
-    send_spawn_pose(&mut host, host_grant);
-    send_spawn_pose(&mut guest, guest_grant);
-    for _ in 0..100 {
-        advance(&mut host, &mut guest);
-    }
-    let rejected_pose = SpawnGrantPacket {
-        pos_x: 100_000.,
-        ..host_grant
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut correction = None;
-    let mut next_report = Instant::now();
-    while correction.is_none() && Instant::now() < deadline {
-        if Instant::now() >= next_report {
-            send_spawn_pose(&mut host, rejected_pose);
-            next_report = Instant::now() + Duration::from_millis(50);
-        }
-        advance(&mut host, &mut guest);
-        correction = host.take_local_correction();
-    }
-    require(correction.is_some(), "managed authoritative correction");
-
-    require(host.report_death(), "Retry reports a native death");
-    wait_for(
-        &mut host,
-        &mut guest,
-        "a Retry death grants a fresh spawn to the crashed racer only",
-        |host, guest| {
-            host.spawn_generation() > host_grant.spawn_generation
-                && guest.spawn_generation() == guest_grant.spawn_generation
-        },
-    );
-    let crashes = guest.take_remote_crashes();
-    require(
-        crashes.len() == 1
-            && crashes[0].player_id == host_grant.player_id
-            && crashes[0].spawn_generation == host_grant.spawn_generation,
-        "Retry broadcasts the old life crash before spawning the new life",
-    );
-    require(
-        guest.match_phase() == 5
-            && !guest.local_round_complete()
-            && guest.take_spawn_grant().is_none(),
-        "a remote crash does not interrupt the other racer's life",
     );
     guest.request_retry();
     wait_for(

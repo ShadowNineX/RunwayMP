@@ -27,7 +27,7 @@ fn racing(manual_start: bool) -> MatchRuntime {
     assert!(match_runtime.bind(1, "steam:one"));
     assert!(match_runtime.bind(2, "steam:two"));
     if manual_start {
-        match_runtime.queue(Command::Start);
+        match_runtime.queue(Command::Start(vec!["steam:one".into(), "steam:two".into()]));
     }
     assert!(match_runtime.tick(0).changed);
     assert_eq!(match_runtime.state().phase, MatchPhase::Loading);
@@ -45,7 +45,7 @@ fn manual_start_loads_then_requires_every_connected_player_native_ready() {
     let mut runtime = MatchRuntime::new(config(true, 2, "retry")).unwrap();
     assert!(runtime.bind(1, "one"));
     assert!(runtime.bind(2, "two"));
-    runtime.queue(Command::Start);
+    runtime.queue(Command::Start(vec!["one".into(), "two".into()]));
     assert!(runtime.tick(0).changed);
     assert_eq!(runtime.state().phase, MatchPhase::Loading);
     assert!(runtime.ready(1, 0));
@@ -54,6 +54,37 @@ fn manual_start_loads_then_requires_every_connected_player_native_ready() {
     assert!(runtime.ready(2, 0));
     assert!(runtime.tick(2).grant_spawn);
     assert_eq!(runtime.state().phase, MatchPhase::Staging);
+}
+
+#[test]
+fn manual_start_waits_for_all_three_roster_members_across_transport_reconnect() {
+    let mut runtime = MatchRuntime::new(config(true, 1, "retry")).unwrap();
+    for (id, name) in [(1, "one"), (2, "two"), (3, "three")] {
+        assert!(runtime.bind(id, name));
+    }
+    runtime.queue(Command::Start(vec![
+        "one".into(),
+        "two".into(),
+        "three".into(),
+    ]));
+    assert!(!runtime.tick(0).grant_spawn);
+    assert!(runtime.ready(1, 0));
+    runtime.remove(2);
+    runtime.remove(3);
+    assert!(!runtime.tick(1).grant_spawn);
+    assert_eq!(runtime.state().phase, MatchPhase::Loading);
+
+    assert!(runtime.bind(4, "two"));
+    assert!(runtime.ready(4, 0));
+    assert!(!runtime.tick(2).grant_spawn);
+    assert!(runtime.bind(5, "three"));
+    assert!(!runtime.tick(3).grant_spawn);
+    assert!(runtime.ready(5, 0));
+    assert!(runtime.tick(4).grant_spawn);
+    assert_eq!(runtime.state().phase, MatchPhase::Staging);
+    for id in [1, 4, 5] {
+        assert_eq!(runtime.player(id).unwrap().spawn_generation, 1);
+    }
 }
 
 #[test]

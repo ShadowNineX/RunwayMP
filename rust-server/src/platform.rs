@@ -93,6 +93,7 @@ pub enum WorkerCommand {
     Start {
         settings: RoomSettings,
         player_id: String,
+        racers: Vec<String>,
     },
     CancelStart {
         player_id: String,
@@ -650,8 +651,7 @@ impl<W: Workers> Platform<W> {
     pub fn set_ready(&mut self, player: &str, room_id: &str, ready: bool) -> Result<Value> {
         let (worker, command) = {
             let room = self.member_mut(player, room_id)?;
-            // Retry rooms start as soon as the host requests it and enough
-            // players have joined the worker. NativeReady remains a separate
+            // Retry has no lobby ready button. NativeReady remains a separate
             // game-protocol signal sent after each client loads the map.
             if room.settings.mode == "retry" {
                 room.lobby_ready.remove(player);
@@ -678,7 +678,7 @@ impl<W: Workers> Platform<W> {
     }
 
     pub fn start(&mut self, player: &str, room_id: &str) -> Result<Value> {
-        let (id, settings) = {
+        let (id, settings, racers) = {
             let room = self.member_mut(player, room_id)?;
             if !room.settings.custom || room.owner != player {
                 return Err(PlatformError::new(403, "room owner required"));
@@ -695,7 +695,11 @@ impl<W: Workers> Platform<W> {
                     "all room members must join and be ready",
                 ));
             }
-            (room.id.clone(), room.settings.clone())
+            (
+                room.id.clone(),
+                room.settings.clone(),
+                room.players.iter().cloned().collect(),
+            )
         };
         self.workers
             .command(
@@ -703,6 +707,7 @@ impl<W: Workers> Platform<W> {
                 WorkerCommand::Start {
                     settings,
                     player_id: player.into(),
+                    racers,
                 },
             )
             .map_err(|_| PlatformError::new(503, "worker command failed"))?;
@@ -814,7 +819,9 @@ impl<W: Workers> Platform<W> {
         if let Ok(room) = self.member_mut(player, room_id) {
             room.admitting.remove(player);
             room.admitted.remove(player);
-            room.lobby_ready.remove(player);
+            if !matches!(room.snapshot.phase.as_str(), LOADING | STAGING | COUNTDOWN) {
+                room.lobby_ready.remove(player);
+            }
             room.disconnected.entry(player.to_owned()).or_insert(now);
         }
     }
@@ -1222,20 +1229,16 @@ fn valid_map(map: &MapRevision) -> bool {
         && map.modes.iter().all(|mode| valid_mode(mode))
 }
 fn ready_to_start(room: &Room) -> bool {
-    if room.settings.mode == "retry" {
-        let minimum_players = if room.settings.custom { 1 } else { 2 };
-        room.players
-            .iter()
-            .filter(|player| room.admitted.contains(*player))
-            .count()
-            >= minimum_players
+    let minimum_players = if room.settings.mode == "retry" && !room.settings.custom {
+        2
     } else {
-        !room.players.is_empty()
-            && room
-                .players
-                .iter()
-                .all(|player| room.admitted.contains(player) && room.lobby_ready.contains(player))
-    }
+        1
+    };
+    room.players.len() >= minimum_players
+        && room.players.iter().all(|player| {
+            room.admitted.contains(player)
+                && (room.settings.mode == "retry" || room.lobby_ready.contains(player))
+        })
 }
 fn room_view(room: &Room) -> Value {
     json!({"id":room.id,"name":room.settings.name,"public":room.settings.public,"mode":room.settings.mode,"deleter_enabled":room.settings.deleter_enabled,"allow_join_in_progress":room.settings.allow_join_in_progress,"players":room.players.len(),"capacity":MAX_ROOM_PLAYERS,"worker":room.worker,"phase":room.snapshot.phase,"round_generation":room.snapshot.round_generation,"playlist":room.settings.playlist})

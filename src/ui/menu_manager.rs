@@ -350,7 +350,17 @@ impl MenuManager {
                 && !self.mutating
                 && Instant::now() >= self.next_poll
             {
-                self.refresh(false);
+                if network.state() == NetworkState::Failed && !self.room_id.is_empty() {
+                    self.send(
+                        "reconnect",
+                        "POST",
+                        &format!("/v1/rooms/{}/reconnect", self.room_id),
+                        json!({}),
+                    );
+                    self.next_poll = Instant::now() + Duration::from_secs(3);
+                } else {
+                    self.refresh(false);
+                }
             }
             if network.state() == NetworkState::Failed {
                 self.view.error = network.get_last_error().to_owned();
@@ -851,6 +861,10 @@ impl MenuManager {
             if is_catalog_tag(&tag) {
                 self.clear_catalog_staging();
             }
+            if tag == "reconnect" && status == 404 {
+                self.next_poll = Instant::now();
+                self.refresh(false);
+            }
             if status == 401 {
                 self.revoke_content(network);
                 network.shutdown();
@@ -936,7 +950,9 @@ impl MenuManager {
         // Background reads are scheduled together by `refresh`.  Their
         // completions must not turn that scheduled poll into an immediate
         // second batch while the other reads are still queued.
-        if !is_catalog_tag(&tag) && !matches!(tag.as_str(), "auth" | "directory" | "me") {
+        if !is_catalog_tag(&tag)
+            && !matches!(tag.as_str(), "auth" | "directory" | "me" | "reconnect")
+        {
             self.next_poll = Instant::now();
         }
     }

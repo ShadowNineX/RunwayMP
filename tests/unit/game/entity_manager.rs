@@ -140,6 +140,41 @@ fn stale_remote_packet_cannot_replace_newer_pose() {
 }
 
 #[test]
+fn reliable_retry_spawn_snaps_to_a_new_life_and_ignores_old_movement() {
+    let mut manager = EntityManager {
+        epoch: 7,
+        ..EntityManager::default()
+    };
+    let now = Instant::now();
+    let old = PlayerPacket {
+        round_id: 3,
+        spawn_generation: 1,
+        pos_x: 10.0,
+        ..packet(9, 50)
+    };
+    manager.accept_packet(old, now);
+    manager.accept_packet(
+        PlayerPacket {
+            sequence: 0,
+            spawn_generation: 2,
+            pos_x: 80.0,
+            ..old
+        },
+        now + Duration::from_millis(30),
+    );
+    manager.accept_packet(
+        PlayerPacket {
+            sequence: 51,
+            ..old
+        },
+        now + Duration::from_millis(40),
+    );
+    let state = &manager.remotes[&9];
+    assert_eq!(state.packet.spawn_generation, 2);
+    assert_eq!(state.motion.sample(0.0).position[0], 80.0);
+}
+
+#[test]
 fn epoch_and_non_finite_packets_are_rejected() {
     let now = Instant::now();
     let mut manager = EntityManager {

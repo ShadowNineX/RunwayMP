@@ -196,56 +196,27 @@ pub fn capture_animation(car: Object) -> VehicleAnimation {
     }
 }
 
-pub fn apply_animation(ghost: Object, animation: VehicleAnimation, delta_seconds: f32) {
+const GHOST_DRIFTING: &str = "currentLerpedState.isDrifting_14_EE8CDAB640C8DAC841B9CD8A592175AF";
+const GHOST_BOOSTING: &str = "currentLerpedState.isBoosting_16_DC0D325541DA896A3304D5B243EF475E";
+
+pub fn apply_animation(
+    ghost: Object,
+    animation: VehicleAnimation,
+    delta_seconds: f32,
+    previous: &mut VehicleAnimation,
+) {
     if !ghost.valid() {
         return;
     }
     let valid = animation.flags & 1 != 0;
-    let was_boosting = ghost
-        .get_bool("currentLerpedState.isBoosting")
-        .unwrap_or(false);
-    let previous_hover = ghost.array_f32_read("currentLerpedState.animData.hoverValuePerWheel");
-    let was_drifting = ghost
-        .get_bool("currentLerpedState.isDrifting")
-        .unwrap_or(false);
+    let was_boosting = previous.flags & 4 != 0;
+    let was_drifting = previous.flags & 2 != 0;
     let value = if valid {
         animation
     } else {
         VehicleAnimation::default()
     };
     let _ = ghost.set("DeltaTime", Value::F32(delta_seconds));
-    let _ = ghost.array_f32_write(
-        "currentLerpedState.animData.currentWheelZOffsets",
-        &value.wheel_z,
-    );
-    let _ = ghost.array_f32_write(
-        "currentLerpedState.animData.wheelRotationValues",
-        &value.wheel_spin,
-    );
-    let _ = ghost.array_f32_write(
-        "currentLerpedState.animData.hoverValuePerWheel",
-        &value.wheel_hover,
-    );
-    let _ = ghost.set(
-        "currentLerpedState.isDrifting",
-        Value::Bool(valid && value.flags & 2 != 0),
-    );
-    let _ = ghost.set(
-        "currentLerpedState.isBoosting",
-        Value::Bool(valid && value.flags & 4 != 0),
-    );
-    let _ = ghost.set(
-        "currentLerpedState.animData.wheelZAngleOffset",
-        Value::F32(value.wheel_steer),
-    );
-    let _ = ghost.set(
-        "currentLerpedState.animData.driftLiftupEffect",
-        Value::F32(value.drift_lift),
-    );
-    let _ = ghost.set(
-        "currentLerpedState.animData.driftLiftupBounce",
-        Value::F32(value.drift_bounce),
-    );
     let instance = mesh(ghost).get_object("AnimScriptInstance");
     if instance.valid() {
         let _ = instance.set("ghostRef", Value::Object(ghost));
@@ -260,6 +231,7 @@ pub fn apply_animation(ghost: Object, animation: VehicleAnimation, delta_seconds
     }
     let boosting = valid && value.flags & 4 != 0;
     if boosting != was_boosting {
+        let _ = ghost.set(GHOST_BOOSTING, Value::Bool(boosting));
         let timeline = ghost.get_object("Timeline_0");
         let _ = call(
             timeline,
@@ -277,25 +249,15 @@ pub fn apply_animation(ghost: Object, animation: VehicleAnimation, delta_seconds
     }
     let drifting = valid && value.flags & 2 != 0;
     if drifting != was_drifting {
+        let _ = ghost.set(GHOST_DRIFTING, Value::Bool(drifting));
         let trigger = ghost.get_object("driftTrigger");
         let _ = call(
             trigger,
             if drifting { "PlayFromStart" } else { "Reverse" },
             &[],
         );
-        let _ = call(
-            ghost,
-            if drifting {
-                "spawnSplineDriftActor"
-            } else {
-                "deactivateSplineDriftActor"
-            },
-            &[],
-        );
     }
-    if previous_hover.is_some_and(|previous| previous != value.wheel_hover) {
-        let _ = call(ghost, "handleHovering", &[]);
-    }
+    *previous = value;
 }
 
 pub fn capture_appearance(manager: Object) -> String {

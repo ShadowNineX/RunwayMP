@@ -639,21 +639,48 @@ impl NetworkManager {
                     if self.managed_match
                         && self.has_session
                         && !self.session_map.is_empty()
-                        && self.native_ready_sent
-                        && !self.local_round_complete()
-                        && p.player_id == self.local_player_id
                         && p.round_id == self.round_id
                         && p.map_epoch == self.session_epoch
-                        && p.spawn_generation > self.spawn_generation
+                        && p.spawn_generation != 0
                         && (!p.dev_teleport || self.dev_worker())
                         && valid_transform(
                             p.origin_x, p.origin_y, p.origin_z, p.pos_x, p.pos_y, p.pos_z, p.pitch,
                             p.yaw, p.roll,
                         )
                     {
-                        self.spawn_generation = p.spawn_generation;
-                        self.local_correction = None;
-                        self.spawn_grant = Some(p)
+                        if p.player_id == self.local_player_id {
+                            if self.native_ready_sent
+                                && !self.local_round_complete()
+                                && p.spawn_generation > self.spawn_generation
+                            {
+                                self.spawn_generation = p.spawn_generation;
+                                self.local_correction = None;
+                                self.spawn_grant = Some(p);
+                            }
+                        } else if reliable
+                            && self.match_phase == 5
+                            && self.roster.contains(&p.player_id)
+                            && !self.terminal_players.contains_key(&p.player_id)
+                            && !self.crashed_generation(p.player_id, p.spawn_generation)
+                        {
+                            on_remote(&PlayerPacket {
+                                player_id: p.player_id,
+                                map_epoch: p.map_epoch,
+                                round_id: p.round_id,
+                                spawn_generation: p.spawn_generation,
+                                origin_x: p.origin_x,
+                                origin_y: p.origin_y,
+                                origin_z: p.origin_z,
+                                pos_x: p.pos_x,
+                                pos_y: p.pos_y,
+                                pos_z: p.pos_z,
+                                pitch: p.pitch,
+                                yaw: p.yaw,
+                                roll: p.roll,
+                                progress: -1.0,
+                                ..PlayerPacket::default()
+                            });
+                        }
                     }
                 }
             }
