@@ -8,6 +8,9 @@ param(
     [string]$ContentDirectory,
     [string]$StateDirectory,
     [string]$PlatformStateDirectory,
+    [ValidatePattern('^[A-Za-z0-9_-]{1,64}$')]
+    [string]$CampaignRunId,
+    [string]$CampaignRunDirectory,
     [ValidateScript({ $_ -gt 0 })]
     [long]$ContentBudgetBytes = 1073741824,
     [string]$GameDirectory = 'G:\SteamLibrary\steamapps\common\Neodash\Runway\Binaries\Win64'
@@ -17,6 +20,18 @@ $projectRoot = Split-Path $PSScriptRoot -Parent
 $gameBinaryDirectory = [IO.Path]::GetFullPath($GameDirectory)
 $gameRoot = [IO.Path]::GetFullPath((Join-Path $gameBinaryDirectory '..\..\..'))
 $gameLauncher = Join-Path $gameRoot 'Runway.exe'
+if ($CampaignRunId -or $CampaignRunDirectory) {
+    if ($PSVersionTable.PSVersion -lt [version]'7.4') {
+        throw 'Campaign coverage requires PowerShell 7.4 or newer to configure both client processes.'
+    }
+    if (!$CampaignRunId -or !$CampaignRunDirectory -or $Instances -ne 2 -or $Stop -or $NoLaunch) {
+        throw 'Campaign coverage needs a run ID, a run directory, and exactly two clients.'
+    }
+    $CampaignRunDirectory = [IO.Path]::GetFullPath($CampaignRunDirectory)
+    if (![IO.Path]::GetRelativePath($projectRoot, $CampaignRunDirectory).StartsWith('build\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Put campaign run directories under the workspace build folder.'
+    }
+}
 $stateDirectory = if ($StateDirectory) { [IO.Path]::GetFullPath($StateDirectory) } else { Join-Path $projectRoot 'dist\dev' }
 $stateFile = Join-Path $stateDirectory 'local-server.json'
 $settingsFile = Join-Path $stateDirectory 'platform-settings.json'
@@ -75,6 +90,9 @@ $platform = Read-State $platformStateFile
 $server = Get-OwnedProcess $platform
 $ownsPlatform = $false
 $settings = Read-State $settingsFile
+if ($server -and $platform.backend -ne 'rust') {
+    throw 'The recorded local platform is from an older build. Stop it explicitly with tools/platform-local.ps1 -Stop before starting the Rust platform.'
+}
 if ($server -and $CatalogPath -and (Resolve-Path -LiteralPath $CatalogPath).Path -ne $platform.catalog) {
     throw 'The running local platform uses another catalog. Stop it explicitly before changing catalogs.'
 }
@@ -86,9 +104,21 @@ if ($server -and $PSBoundParameters.ContainsKey('ContentBudgetBytes') -and $Cont
 }
 if (!$server) {
     if (!$CatalogPath) {
-        $CatalogPath = if ($settings) { $settings.catalog } elseif ($platform) { $platform.catalog } else { $null }
+        # A fresh local service always derives the stock campaign catalog from
+        # the installed CSVs. Do not silently reuse a remembered draft.
+        $manifest = Join-Path $projectRoot 'config\campaign-identities.json'
+        $levels = Join-Path $gameRoot 'Runway\Content\external\levels'
+        if (!(Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Missing campaign identity manifest: $manifest" }
+        if (!(Test-Path -LiteralPath $levels -PathType Container)) { throw "Missing installed campaign levels: $levels" }
+        New-Item -ItemType Directory -Force -Path $stateDirectory | Out-Null
+        $CatalogPath = Join-Path $stateDirectory 'local-campaign-catalog.json'
+        Push-Location $projectRoot
+        try {
+            $catalogJson = & cargo run --quiet --locked --bin catalog_inventory -- local-campaign $manifest $levels
+            if ($LASTEXITCODE -ne 0) { throw 'Installed campaign catalog generation failed.' }
+            ($catalogJson -join "`n") | Set-Content -LiteralPath $CatalogPath -Encoding utf8NoBOM
+        } finally { Pop-Location }
     }
-    if (!$CatalogPath) { throw 'First local setup needs an approved catalog: task dev INSTANCES=2 CATALOG="C:\path\catalog.json"' }
     $startOptions = @{Start = $true; LocalDevAuth = $true; CatalogPath = $CatalogPath}
     $startOptions.StateDirectory = $platformStateDirectoryPath
     $previous = if ($settings) { $settings } else { $platform }
@@ -162,7 +192,19 @@ try {
     foreach ($index in 1..$Instances) {
         $priorGames = @(Get-Process -Name 'Runway-Win64-Shipping' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $shippingExecutable } | Select-Object -ExpandProperty Id)
         $launchTime = Get-Date
-        Start-Process -FilePath $gameLauncher -WorkingDirectory $gameRoot -ArgumentList '-ALLOW_MULTIPLE_INSTANCES -windowed -ResX=1280 -ResY=720' | Out-Null
+        $launchOptions = @{
+            FilePath = $gameLauncher
+            WorkingDirectory = $gameRoot
+            ArgumentList = '-ALLOW_MULTIPLE_INSTANCES -windowed -ResX=1280 -ResY=720'
+        }
+        if ($CampaignRunId) {
+            $launchOptions.Environment = @{
+                RUNWAYMP_CAMPAIGN_RUN_ID = $CampaignRunId
+                RUNWAYMP_CAMPAIGN_ROLE = if ($index -eq 1) { 'host' } else { 'guest' }
+                RUNWAYMP_CAMPAIGN_COMMAND = Join-Path $CampaignRunDirectory 'command.json'
+            }
+        }
+        Start-Process @launchOptions | Out-Null
         $game = $null
         foreach ($attempt in 1..40) {
             Start-Sleep -Milliseconds 500

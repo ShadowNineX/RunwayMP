@@ -38,17 +38,12 @@ $completed = $false
 Push-Location $projectRoot
 try {
     Invoke-Check 'Rust formatting' cargo @('fmt', '--all', '--check')
-    Invoke-Check 'Rust tests' cargo (@('test', '--all-targets') + $cargoOptions)
-    Invoke-Check 'Rust lint' cargo (@('clippy', '--all-targets') + $cargoOptions + @('--', '-D', 'warnings'))
-    Push-Location (Join-Path $projectRoot 'server')
-    try {
-        Invoke-Check 'Go tests' go @('test', './...')
-        Invoke-Check 'Go race tests' go @('test', '-race', './...')
-        Invoke-Check 'Go vet' go @('vet', './...')
-        $managedFixture = Join-Path $reportDirectory 'managed-smoke-fixture.exe'
-        Invoke-Check 'Managed fixture build' go @('test', '-c', '-o', $managedFixture, '.')
-    } finally { Pop-Location }
-    Invoke-Check 'Managed two-client interoperability' cargo (@('run', '--bin', 'managed_smoke') + $cargoOptions + @('--', $managedFixture))
+    Invoke-Check 'Rust tests' cargo (@('test', '--workspace', '--all-targets') + $cargoOptions)
+    Invoke-Check 'Rust lint' cargo (@('clippy', '--workspace', '--all-targets') + $cargoOptions + @('--', '-D', 'warnings'))
+    $cargoTarget = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { Join-Path $projectRoot 'target' }
+    Invoke-Check 'Rust operator build' cargo (@('build', '-p', 'runwaymp-server', '--bin', 'runwaymp-server', '--target-dir', $cargoTarget) + $cargoOptions)
+    $managedFixture = if ($env:CARGO_BUILD_TARGET) { Join-Path $cargoTarget "$($env:CARGO_BUILD_TARGET)\debug\runwaymp-server.exe" } else { Join-Path $cargoTarget 'debug\runwaymp-server.exe' }
+    Invoke-Check 'Managed two-client interoperability' cargo (@('run', '-p', 'runwaymp', '--bin', 'managed_smoke') + $cargoOptions + @('--', $managedFixture))
     Invoke-Check 'Catalog publication and local content pipeline' pwsh @('-NoProfile', '-File', 'tests/catalog_pipeline.ps1')
     if ($Native) {
         Invoke-Check 'Native object identity regressions' pwsh @('-NoProfile', '-File', 'tests/bridge_identity.ps1')

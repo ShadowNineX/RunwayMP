@@ -32,7 +32,6 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path $PSScriptRoot -Parent
-$serverDirectory = Join-Path $projectRoot 'server'
 $stateDirectory = if ($StateDirectory) { [IO.Path]::GetFullPath($StateDirectory) } else { Join-Path $projectRoot 'dist\platform-local' }
 $stateFile = Join-Path $stateDirectory 'master-state.json'
 $operatorPath = Join-Path $stateDirectory 'runwaymp.exe'
@@ -195,17 +194,16 @@ foreach ($port in $WorkerBasePort..($WorkerBasePort + $MaxRooms - 1)) { Test-Ava
 New-Item -ItemType Directory -Force -Path $stateDirectory | Out-Null
 New-AdmissionKeyIfMissing
 
-Push-Location $serverDirectory
+Push-Location $projectRoot
 try {
-    $previousGoCache = $env:GOCACHE
-    $env:GOCACHE = Join-Path $stateDirectory 'gocache'
-    try {
-        & go build -o $operatorPath .
-        if ($LASTEXITCODE -ne 0) { throw 'Operator build failed.' }
-    } finally {
-        if ($null -eq $previousGoCache) { Remove-Item Env:GOCACHE -ErrorAction SilentlyContinue }
-        else { $env:GOCACHE = $previousGoCache }
-    }
+    $cargoTarget = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { Join-Path $projectRoot 'target' }
+    $cargoArgs = @('build', '--locked', '--release', '-p', 'runwaymp-server', '--bin', 'runwaymp-server', '--target-dir', $cargoTarget)
+    if ($LocalDevAuth) { $cargoArgs += @('--features', 'dev-tools') }
+    & cargo @cargoArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Operator build failed.' }
+    $builtOperator = if ($env:CARGO_BUILD_TARGET) { Join-Path $cargoTarget "$($env:CARGO_BUILD_TARGET)\release\runwaymp-server.exe" } else { Join-Path $cargoTarget 'release\runwaymp-server.exe' }
+    if (!(Test-Path -LiteralPath $builtOperator -PathType Leaf)) { throw "Cargo did not produce the operator: $builtOperator" }
+    Copy-Item -LiteralPath $builtOperator -Destination $operatorPath -Force
 } finally { Pop-Location }
 
 if (!$LocalDevAuth) {
@@ -256,6 +254,7 @@ try {
 }
 
 $state = [ordered]@{
+    backend = 'rust'
     process_id = $master.Id
     executable = (Resolve-Path -LiteralPath $operatorPath).Path
     process_started_utc = $master.StartTime.ToUniversalTime().ToString('o')

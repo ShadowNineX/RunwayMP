@@ -29,7 +29,7 @@ tasks:
   test:
     desc: Run the Rust client tests without loading Unreal.
     cmds:
-      - cmd: 'cargo test --locked'
+      - cmd: 'cargo test --locked --workspace --all-targets'
 
   verify-prototype:
     desc: Verify prototype builds and regressions without deploying or launching Neodash.
@@ -39,8 +39,8 @@ tasks:
   check:
     desc: Check Rust formatting and all client targets.
     cmds:
-      - cmd: 'cargo fmt --check'
-      - cmd: 'cargo clippy --locked --all-targets -- -D warnings'
+      - cmd: 'cargo fmt --all --check'
+      - cmd: 'cargo clippy --locked --workspace --all-targets -- -D warnings'
 
   clean:
     desc: Clean Cargo outputs without stopping game processes or removing backups.
@@ -55,17 +55,14 @@ tasks:
       - task: build
 
   build-server:
-    desc: Build the Go ENet + Fiber v3 server executable (runwaymp.exe).
-    dir: server
+    desc: Build the Rust ENet server executable (runwaymp-server.exe).
     cmds:
-      - cmd: 'go build -o runwaymp.exe .'
+      - cmd: 'cargo build --locked --release -p runwaymp-server'
 
   server:
-    desc: Build and run the Go ENet + Fiber v3 multiplayer server.
-    dir: server
-    deps: [build-server]
+    desc: Run the Rust ENet development relay.
     cmds:
-      - cmd: 'powershell -NoProfile -Command ".\runwaymp.exe"'
+      - cmd: 'cargo run --locked --release -p runwaymp-server -- --role relay'
 
   package:
     desc: Build the client-only distributable package.
@@ -92,7 +89,8 @@ tasks:
       CATALOG: '{{.CATALOG | default ""}}'
       CONTENT: '{{.CONTENT | default ""}}'
     cmds:
-      - task: deploy
+      - cmd: 'pwsh -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1 -DevTools'
+      - cmd: 'pwsh -NoProfile -ExecutionPolicy Bypass -File tools/install.ps1 -DevTools -GameDirectory "{{.GAME_DIR}}"'
       - cmd: 'pwsh -NoProfile -ExecutionPolicy Bypass -File tools/dev.ps1 -Instances {{.INSTANCES}} -CatalogPath "{{.CATALOG}}" -ContentDirectory "{{.CONTENT}}" -GameDirectory "{{.GAME_DIR}}"'
 
   dev-stop:
