@@ -10,10 +10,30 @@ use crate::{
     transport::{Transport, TransportConfig, TransportEvent},
 };
 use runwaymp_protocol as wire;
-use std::io;
+use std::{collections::HashMap, io};
 
 const MAX_QUEUED_COMMANDS: usize = 32;
 const LEVEL_CLOCK_INTERVAL_MS: u64 = 250;
+const PENDING_FINISH_WINDOW_MS: u64 = 250;
+#[cfg(feature = "dev-tools")]
+const DEV_FINISH_STAGE_MAP: &str = "level2-05s";
+// The installed stock finish marker's normal, 2,500 cm before its overlap
+// plane. The marker center keeps the staged car inside the plane's vertical
+// bounds while remaining outside the trigger until native physics moves it.
+#[cfg(feature = "dev-tools")]
+const DEV_FINISH_STAGE_POSITION: [f64; 3] = [238_858.174_344_622, 707.482_304_603_4, 1_157.209_961];
+#[cfg(feature = "dev-tools")]
+const DEV_FINISH_STAGE_YAW: f32 = 4.202_319;
+#[cfg(feature = "dev-tools")]
+const DEV_FINISH_STAGE_START_RADIUS_CM: f64 = 25_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingFinish {
+    map_epoch: u32,
+    round_id: u32,
+    generation: u32,
+    requested_ms: u64,
+}
 
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -72,6 +92,7 @@ pub struct ManagedWorker {
     runtime: MatchRuntime,
     commands: Vec<WorkerCommand>,
     movement: MovementAuthority,
+    pending_finishes: HashMap<u32, PendingFinish>,
     map_started_ms: u64,
     next_level_clock_ms: u64,
     level_clock_sequence: u32,
@@ -102,6 +123,7 @@ impl ManagedWorker {
             runtime,
             commands: Vec::new(),
             movement,
+            pending_finishes: HashMap::new(),
             map_started_ms: 0,
             next_level_clock_ms: 0,
             level_clock_sequence: 0,
@@ -158,6 +180,7 @@ impl ManagedWorker {
         }
         let now = self.transport.now_ms();
         let mut output = Vec::new();
+        self.retain_pending_finishes(now);
         self.apply_commands(&mut output);
         for event in self.transport.poll() {
             self.apply_transport_event(event, now, &mut output);
@@ -171,6 +194,7 @@ impl ManagedWorker {
                 .transport
                 .set_managed_session(config.map_id, rules, config.map_epoch);
             self.movement.set_active_map(config.map_epoch);
+            self.pending_finishes.clear();
             self.map_started_ms = now;
             self.next_level_clock_ms = now;
             self.level_clock_sequence = 0;
@@ -183,6 +207,7 @@ impl ManagedWorker {
         if tick.grant_spawn {
             self.grant_spawns();
         }
+        self.retain_pending_finishes(now);
         if now >= self.next_level_clock_ms {
             self.next_level_clock_ms = now.saturating_add(LEVEL_CLOCK_INTERVAL_MS);
             self.level_clock_sequence = self.level_clock_sequence.wrapping_add(1).max(1);
@@ -209,6 +234,7 @@ impl ManagedWorker {
                     if let Some(player_id) = self.runtime.player_id_for_identity(&identity) {
                         let eliminated = self.runtime.leave(player_id);
                         self.movement.remove_player(player_id);
+                        self.pending_finishes.remove(&player_id);
                         if eliminated {
                             self.broadcast_lifecycle(player_id, wire::LIFECYCLE_ELIMINATED);
                         }
@@ -284,6 +310,7 @@ impl ManagedWorker {
                     .map(|player| player.steam_id.clone());
                 let eliminated = self.runtime.remove(player_id);
                 self.movement.remove_player(player_id);
+                self.pending_finishes.remove(&player_id);
                 output.push(WorkerEvent::Disconnected {
                     player_id,
                     identity,
@@ -302,9 +329,11 @@ impl ManagedWorker {
                     return;
                 }
                 match self.movement.apply(player_id, packet, now) {
-                    MovementOutcome::Accepted { authoritative } => self
-                        .transport
-                        .broadcast_unreliable_except(player_id, authoritative.encode()),
+                    MovementOutcome::Accepted { authoritative } => {
+                        self.transport
+                            .broadcast_unreliable_except(player_id, authoritative.encode());
+                        self.try_pending_finish(player_id, now);
+                    }
                     MovementOutcome::Rejected {
                         correction: Some(packet),
                     } => {
@@ -349,6 +378,7 @@ impl ManagedWorker {
                     .retry(player_id, round_id, generation)
                     .is_some()
                 {
+                    self.pending_finishes.remove(&player_id);
                     self.grant_spawn_to(player_id);
                 }
             }
@@ -365,6 +395,7 @@ impl ManagedWorker {
                 generation,
             } => {
                 if self.runtime.death(player_id, round_id, generation) {
+                    self.pending_finishes.remove(&player_id);
                     self.broadcast_remote_crash(player_id);
                     if self
                         .runtime
@@ -388,11 +419,26 @@ impl ManagedWorker {
                 round_id,
                 generation,
             } => {
-                if self.finish_pose_valid(player_id, round_id, generation, now)
-                    && self.runtime.finish(player_id, round_id, generation, now)
-                {
-                    self.broadcast_lifecycle(player_id, wire::LIFECYCLE_FINISHED);
-                    self.broadcast_match_state();
+                let request = PendingFinish {
+                    map_epoch: self.runtime.state().map_epoch,
+                    round_id,
+                    generation,
+                    requested_ms: now,
+                };
+                if !self.finish_request_current(player_id, request) {
+                    self.pending_finishes.remove(&player_id);
+                } else if !self.accept_finish(player_id, request, now) {
+                    self.pending_finishes
+                        .entry(player_id)
+                        .and_modify(|pending| {
+                            if pending.map_epoch != request.map_epoch
+                                || pending.round_id != request.round_id
+                                || pending.generation != request.generation
+                            {
+                                *pending = request;
+                            }
+                        })
+                        .or_insert(request);
                 }
             }
             TransportEvent::SetName { player_id, name } => {
@@ -433,6 +479,70 @@ impl ManagedWorker {
                 (config.finish_min, config.finish_max),
                 now,
             )
+    }
+
+    fn finish_request_current(&self, player_id: u32, request: PendingFinish) -> bool {
+        self.runtime.state().map_epoch == request.map_epoch
+            && self
+                .runtime
+                .transform_allowed(player_id, request.round_id, request.generation)
+    }
+
+    fn accept_finish(&mut self, player_id: u32, request: PendingFinish, now: u64) -> bool {
+        if !self.finish_request_current(player_id, request)
+            || !self.finish_pose_valid(player_id, request.round_id, request.generation, now)
+            || !self.runtime.finish(
+                player_id,
+                request.round_id,
+                request.generation,
+                request.requested_ms,
+            )
+        {
+            return false;
+        }
+        self.pending_finishes.remove(&player_id);
+        #[cfg(feature = "dev-tools")]
+        if self.dev_tools {
+            let config = self.runtime.config();
+            eprintln!(
+                "[RunwayMP] finish_accepted room={} worker={} map={} map_epoch={} round={} player={} generation={} event_ms={} accepted_ms={}",
+                config.room_id,
+                config.worker_id,
+                config.map_id,
+                request.map_epoch,
+                request.round_id,
+                player_id,
+                request.generation,
+                request.requested_ms,
+                now,
+            );
+        }
+        self.broadcast_lifecycle(player_id, wire::LIFECYCLE_FINISHED);
+        self.broadcast_match_state();
+        true
+    }
+
+    fn try_pending_finish(&mut self, player_id: u32, now: u64) {
+        let Some(request) = self.pending_finishes.remove(&player_id) else {
+            return;
+        };
+        if now.saturating_sub(request.requested_ms) <= PENDING_FINISH_WINDOW_MS
+            && self.finish_request_current(player_id, request)
+            && !self.accept_finish(player_id, request, now)
+        {
+            self.pending_finishes.insert(player_id, request);
+        }
+    }
+
+    fn retain_pending_finishes(&mut self, now: u64) {
+        let state = self.runtime.state();
+        let runtime = &self.runtime;
+        self.pending_finishes.retain(|player_id, request| {
+            now.saturating_sub(request.requested_ms) <= PENDING_FINISH_WINDOW_MS
+                && state.phase == MatchPhase::Racing
+                && state.map_epoch == request.map_epoch
+                && runtime.transform_allowed(*player_id, request.round_id, request.generation)
+        });
     }
 
     fn grant_spawns(&mut self) {
@@ -484,10 +594,14 @@ impl ManagedWorker {
 
     #[cfg(feature = "dev-tools")]
     fn dev_teleport(&mut self, player: u32, request: wire::DevTeleportRequest, now: u64) {
-        if !self.dev_tools
-            || player == request.target
-            || request.map_epoch != self.runtime.state().map_epoch
-        {
+        if !self.dev_tools || request.map_epoch != self.runtime.state().map_epoch {
+            return;
+        }
+        if request.target == 0 {
+            self.dev_stage_before_finish(player, request, now);
+            return;
+        }
+        if player == request.target {
             return;
         }
         let Some(target) = self.movement.fresh_report(request.target, now) else {
@@ -525,6 +639,7 @@ impl ManagedWorker {
         else {
             return;
         };
+        self.pending_finishes.remove(&player);
         self.send_spawn(wire::SpawnGrantPacket {
             player_id: player,
             round_id: request.round_id,
@@ -539,6 +654,110 @@ impl ManagedWorker {
             pitch: target.pitch,
             yaw: target.yaw,
             roll: target.roll,
+            dev_teleport: true,
+            spawn_slot: 0,
+            race_elapsed_ms: self
+                .runtime
+                .state()
+                .race_started_ms
+                .map(|start| now.saturating_sub(start))
+                .unwrap_or_default()
+                .try_into()
+                .unwrap_or(u32::MAX),
+        });
+    }
+
+    #[cfg(feature = "dev-tools")]
+    fn dev_stage_before_finish(
+        &mut self,
+        player: u32,
+        request: wire::DevTeleportRequest,
+        now: u64,
+    ) {
+        let config = self.runtime.config().clone();
+        if config.mode != "retry"
+            || config.deleter_enabled
+            || config.map_id != DEV_FINISH_STAGE_MAP
+            || request.map_epoch != config.map_epoch
+            || !self
+                .runtime
+                .transform_allowed(player, request.round_id, request.spawn_generation)
+        {
+            return;
+        }
+        let (Some(source), Some(pose)) = (
+            self.movement.fresh_report(player, now),
+            self.movement.pose(player),
+        ) else {
+            return;
+        };
+        if source.map_epoch != request.map_epoch
+            || source.round_id != request.round_id
+            || source.spawn_generation != request.spawn_generation
+        {
+            return;
+        }
+        let start = config.start.position;
+        let dx = pose.world[0] - f64::from(start[0]);
+        let dy = pose.world[1] - f64::from(start[1]);
+        let dz = pose.world[2] - f64::from(start[2]);
+        if dx.mul_add(dx, dy * dy) > DEV_FINISH_STAGE_START_RADIUS_CM.powi(2)
+            || dz.abs() > DEV_FINISH_STAGE_START_RADIUS_CM
+        {
+            return;
+        }
+        let stage = [
+            (DEV_FINISH_STAGE_POSITION[0] - f64::from(source.origin_x)) as f32,
+            (DEV_FINISH_STAGE_POSITION[1] - f64::from(source.origin_y)) as f32,
+            (DEV_FINISH_STAGE_POSITION[2] - f64::from(source.origin_z)) as f32,
+        ];
+        if !wire::validation::valid_transform(
+            source.origin_x,
+            source.origin_y,
+            source.origin_z,
+            stage[0],
+            stage[1],
+            stage[2],
+            0.0,
+            DEV_FINISH_STAGE_YAW,
+            0.0,
+        ) {
+            return;
+        }
+        let Some(generation) =
+            self.runtime
+                .advance_spawn(player, request.round_id, request.spawn_generation)
+        else {
+            return;
+        };
+        self.pending_finishes.remove(&player);
+        eprintln!(
+            "[RunwayMP] finish_stage_granted room={} worker={} map={} map_epoch={} round={} player={} generation={} world_x={:.3} world_y={:.3} world_z={:.3}",
+            config.room_id,
+            config.worker_id,
+            config.map_id,
+            request.map_epoch,
+            request.round_id,
+            player,
+            generation,
+            DEV_FINISH_STAGE_POSITION[0],
+            DEV_FINISH_STAGE_POSITION[1],
+            DEV_FINISH_STAGE_POSITION[2],
+        );
+        self.send_spawn(wire::SpawnGrantPacket {
+            player_id: player,
+            round_id: request.round_id,
+            spawn_generation: generation,
+            map_epoch: request.map_epoch,
+            origin_x: source.origin_x,
+            origin_y: source.origin_y,
+            origin_z: source.origin_z,
+            pos_x: stage[0],
+            pos_y: stage[1],
+            pos_z: stage[2],
+            pitch: 0.0,
+            yaw: DEV_FINISH_STAGE_YAW,
+            roll: 0.0,
             dev_teleport: true,
             spawn_slot: 0,
             race_elapsed_ms: self
