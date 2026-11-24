@@ -1,4 +1,10 @@
 use super::*;
+
+#[test]
+fn custom_round_limit_minutes_are_stable_and_include_no_limit() {
+    assert_eq!(CUSTOM_ROUND_LIMIT_MINUTES, [0, 1, 2, 3, 5, 10]);
+}
+
 #[test]
 fn transform_layout_matches_v12() {
     let p = ClientTransformPacket {

@@ -43,6 +43,7 @@ pub enum ActionKind {
     SetMode,
     ToggleDeleter,
     ToggleLateJoin,
+    ToggleRoundLimit,
     PreviousPage,
     NextPage,
     TogglePrivacy,
@@ -132,6 +133,7 @@ pub struct Lobby {
     pub members: Vec<LobbyMember>,
     pub deleter_enabled: bool,
     pub allow_join_in_progress: bool,
+    pub round_limit_minutes: u8,
     pub max_players: u32,
 }
 
@@ -153,6 +155,7 @@ impl Default for Lobby {
             members: Vec::new(),
             deleter_enabled: true,
             allow_join_in_progress: true,
+            round_limit_minutes: 0,
             max_players: 8,
         }
     }
@@ -403,7 +406,7 @@ impl NativeMenu {
             }
             .into(),
             subtitle: if self.view.screen == Screen::Lobby {
-                let mut details = Vec::with_capacity(3);
+                let mut details = Vec::with_capacity(4);
                 if !self.view.join_code.is_empty() {
                     details.push(format!("Join code {}", self.view.join_code));
                 }
@@ -414,6 +417,9 @@ impl NativeMenu {
                         "Selected map  {}",
                         super::banner_label(map_name, 72)
                     ));
+                }
+                if self.view.lobby.round_limit_minutes > 0 {
+                    details.push(format!("{} min limit", self.view.lobby.round_limit_minutes));
                 }
                 details.join("  ·  ")
             } else if self.view.name.is_empty() {
@@ -589,6 +595,11 @@ impl NativeMenu {
         }
         if lobby.owner {
             layout.actions.push(Row::Heading("MATCH SETTINGS".into()));
+            layout.actions.push(button(
+                round_limit_label(lobby.round_limit_minutes),
+                Action::new(ActionKind::ToggleRoundLimit),
+                self.view.actions_available && lobby.editable,
+            ));
             let next = if lobby.rules == Rules::Retry {
                 Rules::OneLife
             } else {
@@ -820,6 +831,14 @@ fn rules_label(rules: Rules) -> &'static str {
     match rules {
         Rules::Retry => "Retry",
         Rules::OneLife => "One life",
+    }
+}
+
+fn round_limit_label(minutes: u8) -> String {
+    if minutes == 0 {
+        "Round limit: Off".into()
+    } else {
+        format!("Round limit: {minutes} min")
     }
 }
 

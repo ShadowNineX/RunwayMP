@@ -82,6 +82,7 @@ pub struct MenuManager {
     leave_deadline: Option<Instant>,
     next_poll: Instant,
     game_status: String,
+    gameplay_ready: bool,
     native_stopwatch_seconds: Option<f32>,
 }
 
@@ -125,6 +126,7 @@ impl MenuManager {
             leave_deadline: None,
             next_poll: Instant::now(),
             game_status: String::new(),
+            gameplay_ready: false,
             native_stopwatch_seconds: None,
         }
     }
@@ -397,6 +399,7 @@ impl MenuManager {
 
     pub fn publish(&mut self, network: &NetworkManager, status: &GameStatus) {
         self.game_status.clone_from(&status.status);
+        self.gameplay_ready = status.gameplay_ready;
         self.native_stopwatch_seconds = status.native_stopwatch_seconds;
         if self.view.open {
             self.publish_network(network);
@@ -562,6 +565,7 @@ impl MenuManager {
             | ActionKind::TogglePrivacy
             | ActionKind::ToggleDeleter
             | ActionKind::ToggleLateJoin
+            | ActionKind::ToggleRoundLimit
             | ActionKind::SetMode => self.update_settings(action),
             ActionKind::VoteMap => {
                 if self.view.screen == Screen::Results
@@ -1268,13 +1272,16 @@ impl MenuManager {
                 .get("allow_join_in_progress")
                 .and_then(Json::as_bool)
                 .unwrap_or(true),
+            round_limit_minutes: round_limit_minutes(room),
             max_players: number(room, "capacity"),
         };
         let native_ready_intent = self.view.lobby.rules == Rules::Retry || self.view.lobby.ready;
         network.set_ready_intent(native_ready_intent);
-        self.view.screen = Screen::Lobby;
+        if !self.gameplay_ready {
+            self.view.screen = Screen::Lobby;
+            self.view.status = format!("Room: {} · {}", self.room_name, text(room, "phase"));
+        }
         self.queued = false;
-        self.view.status = format!("Room: {} · {}", self.room_name, text(room, "phase"));
         if let Some(assignment) = worker_assignment(value) {
             let worker_changed = assignment.instance_id != self.worker_id;
             // A room can be reassigned while the current ENet peer is still
@@ -1457,6 +1464,12 @@ impl MenuManager {
         if action.kind == ActionKind::ToggleLateJoin {
             settings["allow_join_in_progress"] = (!self.view.lobby.allow_join_in_progress).into();
         }
+        let round_limit = if action.kind == ActionKind::ToggleRoundLimit {
+            next_round_limit(self.view.lobby.round_limit_minutes)
+        } else {
+            self.view.lobby.round_limit_minutes
+        };
+        settings["round_limit_minutes"] = round_limit.into();
         self.send(
             "settings",
             "PUT",
@@ -1467,8 +1480,16 @@ impl MenuManager {
     fn publish_network(&mut self, network: &NetworkManager) {
         self.view.stopwatch_only = false;
         if network.is_managed_match() {
-            match network.match_phase() {
+            let phase = network.match_phase();
+            // Native readiness is also available in dev builds, which omit
+            // the stopwatch. Keep loaded racers out of the interactive lobby.
+            let compact = compact_gameplay_overlay(phase, self.gameplay_ready);
+            if compact {
+                self.view.screen = Screen::Racing;
+            }
+            match phase {
                 0 if self.view.lobby.active && self.view.lobby.editable => {
+                    self.view.screen = Screen::Lobby;
                     self.view.status = if self.view.lobby.rules == Rules::Retry {
                         if self.view.lobby.can_start {
                             "Start match to load the selected map."
@@ -1488,7 +1509,11 @@ impl MenuManager {
                 }
                 2 => {
                     self.view.status = if self.game_status.is_empty() {
-                        "Loading the selected map…".into()
+                        if compact {
+                            "Waiting for players to finish loading".into()
+                        } else {
+                            "Loading the selected map…".into()
+                        }
                     } else {
                         self.game_status.clone()
                     };
@@ -1504,9 +1529,11 @@ impl MenuManager {
                     }
                 }
                 5 => {
-                    let round_time = network
-                        .clock_ready()
-                        .then(|| network.phase_remaining_seconds());
+                    let round_time = configured_round_time(
+                        self.view.lobby.round_limit_minutes,
+                        network.clock_ready(),
+                        network.phase_remaining_seconds(),
+                    );
                     if network.is_one_life_match() && network.is_eliminated() {
                         self.view.screen = Screen::Racing;
                         self.view.status = append_round_time(
@@ -1526,7 +1553,9 @@ impl MenuManager {
                         return;
                     }
                     if network.spawn_generation() == 0 {
-                        self.view.screen = Screen::Lobby;
+                        if !compact {
+                            self.view.screen = Screen::Lobby;
+                        }
                         self.view.status = if self.view.lobby.allow_join_in_progress {
                             if self.game_status.is_empty() {
                                 "Joining the current race…".into()
@@ -1568,6 +1597,7 @@ fn racing_overlay_status(
         return ("Waiting for race synchronization…".into(), false);
     }
     let message = match status {
+        "Confirming finish…" => Some("Confirming finish…"),
         "Waiting for the server to reset the car"
         | "Waiting for Neodash to respawn the local car" => Some("Respawning…"),
         "Waiting for the server to confirm elimination" => Some("Waiting for elimination…"),
@@ -1591,6 +1621,18 @@ fn racing_overlay_status(
     let status = append_round_time(elapsed, round_time);
     let visible = !status.is_empty();
     (status, visible)
+}
+
+fn compact_gameplay_overlay(match_phase: u8, gameplay_ready: bool) -> bool {
+    gameplay_ready && matches!(match_phase, 2..=5)
+}
+
+fn configured_round_time(
+    round_limit_minutes: u8,
+    clock_ready: bool,
+    phase_remaining_seconds: f64,
+) -> Option<f64> {
+    (round_limit_minutes != 0 && clock_ready).then_some(phase_remaining_seconds)
 }
 
 fn append_round_time(mut status: String, remaining: Option<f64>) -> String {
@@ -1625,6 +1667,24 @@ fn voting_status(clock_ready: bool, seconds_remaining: f64) -> String {
     } else {
         "Vote for the next approved map · Synchronizing vote timer…".into()
     }
+}
+
+fn round_limit_minutes(room: &Json) -> u8 {
+    let value = u8::try_from(number(room, "round_limit_minutes")).unwrap_or(0);
+    if crate::protocol::CUSTOM_ROUND_LIMIT_MINUTES.contains(&value) {
+        value
+    } else {
+        0
+    }
+}
+
+fn next_round_limit(current: u8) -> u8 {
+    let values = crate::protocol::CUSTOM_ROUND_LIMIT_MINUTES;
+    let index = values
+        .iter()
+        .position(|value| *value == current)
+        .unwrap_or(0);
+    values[(index + 1) % values.len()]
 }
 
 #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]

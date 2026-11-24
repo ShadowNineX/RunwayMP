@@ -1,7 +1,7 @@
 use super::{
     COMPACT_PANEL_HEIGHT, DISCOVERY_PERIOD, accepts_main_menu, campaign_thumbnail_path,
-    map_grid_coordinates, needs_game_only_without_native_snapshot, panel_viewport_size,
-    render_retry_delay, shifted_menu_translation,
+    main_menu_mutation_allowed, map_grid_coordinates, needs_game_only_without_native_snapshot,
+    panel_viewport_size, render_retry_delay, shifted_menu_translation,
 };
 
 #[test]
@@ -80,6 +80,12 @@ fn only_interactive_overlay_without_native_menu_returns_to_game() {
     assert!(needs_game_only_without_native_snapshot(false, true));
     assert!(!needs_game_only_without_native_snapshot(false, false));
     assert!(!needs_game_only_without_native_snapshot(true, true));
+}
+
+#[test]
+fn active_multiplayer_never_mutates_a_rebuilt_native_main_menu() {
+    assert!(!main_menu_mutation_allowed(true));
+    assert!(main_menu_mutation_allowed(false));
 }
 
 #[test]

@@ -7,6 +7,7 @@
 
 use crate::admission::{AdmissionClaims, AdmissionIssuer, random_id, unix_seconds};
 use ring::rand::{SecureRandom, SystemRandom};
+use runwaymp_protocol::CUSTOM_ROUND_LIMIT_MINUTES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,6 +64,7 @@ pub struct RoomSettings {
     pub mode: String,
     pub deleter_enabled: bool,
     pub allow_join_in_progress: bool,
+    pub round_limit_minutes: u8,
     pub playlist: Vec<MapRevision>,
 }
 
@@ -526,6 +528,7 @@ impl<W: Workers> Platform<W> {
                 mode: mode.into(),
                 deleter_enabled: true,
                 allow_join_in_progress: true,
+                round_limit_minutes: 3,
                 playlist: vec![map],
             },
         )?;
@@ -721,6 +724,7 @@ impl<W: Workers> Platform<W> {
         mut settings: RoomSettings,
         deleter_enabled: Option<bool>,
         allow_join_in_progress: Option<bool>,
+        round_limit_minutes: Option<u8>,
     ) -> Result<Value> {
         self.validate_settings(&mut settings, true)?;
         let mode_changed = {
@@ -736,6 +740,11 @@ impl<W: Workers> Platform<W> {
             settings.deleter_enabled = deleter_enabled.unwrap_or(room.settings.deleter_enabled);
             settings.allow_join_in_progress =
                 allow_join_in_progress.unwrap_or(room.settings.allow_join_in_progress);
+            settings.round_limit_minutes =
+                round_limit_minutes.unwrap_or(room.settings.round_limit_minutes);
+            if !CUSTOM_ROUND_LIMIT_MINUTES.contains(&settings.round_limit_minutes) {
+                return Err(PlatformError::new(400, "invalid round limit"));
+            }
             settings.mode != room.settings.mode
         };
         self.workers
@@ -1018,6 +1027,14 @@ impl<W: Workers> Platform<W> {
             return Err(PlatformError::new(400, "playlist required"));
         }
         settings.playlist = valid;
+        if custom {
+            if !CUSTOM_ROUND_LIMIT_MINUTES.contains(&settings.round_limit_minutes) {
+                return Err(PlatformError::new(400, "invalid round limit"));
+            }
+        } else {
+            // Quick Play is intentionally always a three-minute race.
+            settings.round_limit_minutes = 3;
+        }
         settings.custom = custom;
         Ok(())
     }
@@ -1241,7 +1258,7 @@ fn ready_to_start(room: &Room) -> bool {
         })
 }
 fn room_view(room: &Room) -> Value {
-    json!({"id":room.id,"name":room.settings.name,"public":room.settings.public,"mode":room.settings.mode,"deleter_enabled":room.settings.deleter_enabled,"allow_join_in_progress":room.settings.allow_join_in_progress,"players":room.players.len(),"capacity":MAX_ROOM_PLAYERS,"worker":room.worker,"phase":room.snapshot.phase,"round_generation":room.snapshot.round_generation,"playlist":room.settings.playlist})
+    json!({"id":room.id,"name":room.settings.name,"public":room.settings.public,"mode":room.settings.mode,"deleter_enabled":room.settings.deleter_enabled,"allow_join_in_progress":room.settings.allow_join_in_progress,"round_limit_minutes":room.settings.round_limit_minutes,"players":room.players.len(),"capacity":MAX_ROOM_PLAYERS,"worker":room.worker,"phase":room.snapshot.phase,"round_generation":room.snapshot.round_generation,"playlist":room.settings.playlist})
 }
 fn six_candidates(
     playlist: &[MapRevision],

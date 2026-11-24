@@ -88,6 +88,58 @@ fn manual_start_waits_for_all_three_roster_members_across_transport_reconnect() 
 }
 
 #[test]
+fn manual_start_recovers_ready_survivors_after_bounded_native_travel_grace() {
+    let mut recovery_config = config(true, 2, "retry");
+    recovery_config.allow_join_in_progress = true;
+    let mut runtime = MatchRuntime::new(recovery_config).unwrap();
+    for (id, name) in [(1, "one"), (2, "two"), (3, "three")] {
+        assert!(runtime.bind(id, name));
+    }
+    runtime.queue(Command::Start(vec![
+        "one".into(),
+        "two".into(),
+        "three".into(),
+    ]));
+    assert!(runtime.tick(0).changed);
+    assert!(runtime.ready(1, 0));
+    assert!(runtime.ready(2, 0));
+    runtime.remove(3);
+
+    assert!(!runtime.tick(24_999).grant_spawn);
+    assert_eq!(runtime.state().phase, MatchPhase::Loading);
+    assert!(runtime.tick(25_000).grant_spawn);
+    assert_eq!(runtime.state().phase, MatchPhase::Staging);
+    assert_eq!(runtime.player(1).unwrap().spawn_generation, 1);
+    assert_eq!(runtime.player(2).unwrap().spawn_generation, 1);
+
+    // The failed traveler can reconnect only as a configured late join; it
+    // does not block or replace the survivors' just-issued spawn grants.
+    assert!(runtime.bind(4, "three"));
+    let round = runtime.state().round_id;
+    assert!(runtime.admit_late_spawn(4, round));
+    assert_eq!(runtime.player(4).unwrap().spawn_generation, 1);
+}
+
+#[test]
+fn staging_disconnect_cancels_manual_start_without_reentering_loading() {
+    let mut runtime = MatchRuntime::new(config(true, 2, "retry")).unwrap();
+    assert!(runtime.bind(1, "one"));
+    assert!(runtime.bind(2, "two"));
+    runtime.queue(Command::Start(vec!["one".into(), "two".into()]));
+    assert!(runtime.tick(0).changed);
+    assert!(runtime.ready(1, 0));
+    assert!(runtime.ready(2, 0));
+    assert!(runtime.tick(1).grant_spawn);
+    assert_eq!(runtime.state().phase, MatchPhase::Staging);
+
+    runtime.remove(2);
+    assert!(runtime.tick(3_001).changed);
+    assert_eq!(runtime.state().phase, MatchPhase::Waiting);
+    assert!(!runtime.tick(3_002).changed);
+    assert_eq!(runtime.state().phase, MatchPhase::Waiting);
+}
+
+#[test]
 fn automatic_room_recovers_when_a_racer_disconnects_during_loading() {
     let mut runtime = MatchRuntime::new(config(false, 2, "retry")).unwrap();
     assert!(runtime.bind(1, "one"));

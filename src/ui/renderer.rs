@@ -65,6 +65,12 @@ fn needs_game_only_without_native_snapshot(
     !has_native_snapshot && overlay_controls_input
 }
 
+fn main_menu_mutation_allowed(multiplayer_open: bool) -> bool {
+    // The live menu may be torn down and rebuilt while a managed race travels.
+    // Its new widget tree is not needed until multiplayer has actually closed.
+    !multiplayer_open
+}
+
 fn accepts_main_menu(
     has_layout: bool,
     has_settings: bool,
@@ -185,13 +191,13 @@ impl NativeMenuRenderer {
             super::Screen::Racing | super::Screen::Results
         );
         if self.tick == 1 || self.tick.is_multiple_of(DISCOVERY_PERIOD) {
-            if menu.view().open && in_game {
-                if !self.owner.valid() {
-                    self.owner = find_first("PC_MainMenu_C");
-                }
-            } else {
+            if main_menu_mutation_allowed(menu.view().open) {
                 self.discover(menu);
                 self.inject_main_button(menu);
+            } else if in_game && !self.owner.valid() {
+                // The compact HUD still needs a controller for viewport and
+                // input management, but must not touch a rebuilt main menu.
+                self.owner = find_first("PC_MainMenu_C");
             }
         }
         if !menu.view().open {

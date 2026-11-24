@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use super::remote_effects::DriftTrail;
 use crate::protocol::{
     CameraPose, CarBumpPacket, PlayerPacket, SpawnGrantPacket, VehicleAnimation,
 };
@@ -21,6 +22,7 @@ const DISCOVERY_INTERVAL: Duration = Duration::from_millis(500);
 const REMOTE_TIMEOUT: Duration = Duration::from_millis(2500);
 const SEND_INTERVAL: Duration = Duration::from_millis(33);
 const NATIVE_RESPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+const FINISH_CONFIRMATION_TIMEOUT: Duration = Duration::from_millis(750);
 const STOPWATCH_SYNC_INTERVAL: Duration = Duration::from_millis(250);
 const GHOST_LIFETIME: f32 = 4.0;
 const GHOST_ASSET: &str = "/Game/ghosts/ghostCar.ghostCar";
@@ -214,6 +216,29 @@ fn input_action(held: bool, may_drive: bool) -> Option<&'static str> {
     }
 }
 
+fn stop_car_physics(car: Object) {
+    let mesh = car.get_object("Mesh");
+    let body = if mesh.valid() {
+        mesh
+    } else {
+        car.get_object("RootComponent")
+    };
+    let _ = body.invoke(
+        "SetAllPhysicsLinearVelocity",
+        &[
+            Arg::vec3("NewVel", [0.0; 3]),
+            Arg::bool("bAddToCurrent", false),
+        ],
+    );
+    let _ = body.invoke(
+        "SetAllPhysicsAngularVelocityInDegrees",
+        &[
+            Arg::vec3("NewAngVel", [0.0; 3]),
+            Arg::bool("bAddToCurrent", false),
+        ],
+    );
+}
+
 fn keep_native_world_running(managed: bool, phase: u8, selected_world_ready: bool) -> bool {
     managed && matches!(phase, 2..=6) && selected_world_ready
 }
@@ -305,17 +330,28 @@ pub trait NetworkPort {
     fn report_native_ready(&mut self) -> bool;
     fn request_retry(&mut self);
     fn report_death(&mut self) -> bool;
-    fn report_finish(&mut self);
+    fn report_finish(&mut self) -> bool;
 }
 
 #[derive(Clone, Copy, Debug)]
 struct RemoteActor {
     object: Object,
     animation: VehicleAnimation,
+    drift_trail: DriftTrail,
+    life: (u32, u32),
     collision_enabled: bool,
     collision_configured: bool,
     next_collision_attempt: Instant,
     reported_spawn_failure: bool,
+}
+
+impl RemoteActor {
+    fn destroy(mut self) {
+        if self.object.valid() {
+            self.drift_trail.clear(self.object);
+            let _ = self.object.invoke("K2_DestroyActor", &[]);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -408,6 +444,9 @@ pub struct EntityManager {
     spectator: SpectatorController,
     remote_effects: RemoteEffects,
     pending_finish: bool,
+    finish_reported_at: Option<Instant>,
+    finished_car: Object,
+    finished_physics: Object,
     managed_match: bool,
     managed_race: bool,
     one_life_match: bool,
@@ -505,6 +544,9 @@ impl Default for EntityManager {
             spectator: SpectatorController::default(),
             remote_effects: RemoteEffects::default(),
             pending_finish: false,
+            finish_reported_at: None,
+            finished_car: Object::default(),
+            finished_physics: Object::default(),
             managed_match: false,
             managed_race: false,
             one_life_match: false,
@@ -714,6 +756,7 @@ impl EntityManager {
     }
 
     fn restore_server_rules(&mut self) {
+        self.release_finished_car();
         if let Some(ambience) = self.deleter_original.take()
             && self.deleter_controller.valid()
         {
@@ -791,9 +834,7 @@ impl EntityManager {
         self.emergency_restore_collision();
         self.restore_server_rules();
         for (_, actor) in self.actors.drain() {
-            if actor.object.valid() {
-                let _ = actor.object.invoke("K2_DestroyActor", &[]);
-            }
+            actor.destroy();
         }
         self.remotes.clear();
         self.hud.clear();
@@ -808,9 +849,7 @@ impl EntityManager {
         self.emergency_restore_collision();
         self.restore_server_rules();
         for (_, actor) in self.actors.drain() {
-            if actor.object.valid() {
-                let _ = actor.object.invoke("K2_DestroyActor", &[]);
-            }
+            actor.destroy();
         }
         self.remotes.clear();
         self.hud.clear();
@@ -901,13 +940,12 @@ impl EntityManager {
         {
             self.dev_motion_probe = None;
         }
+        self.release_finished_car();
         self.spectator.restore(self.local_car);
         self.remote_effects.reset();
         self.emergency_disable_contacts();
         for (_, actor) in self.actors.drain() {
-            if actor.object.valid() {
-                let _ = actor.object.invoke("K2_DestroyActor", &[]);
-            }
+            actor.destroy();
         }
         self.remotes.clear();
         self.hud.clear();
@@ -1222,10 +1260,8 @@ impl EntityManager {
         if self.spectator.target_id() == Some(id) {
             self.spectator.detach_target();
         }
-        if let Some(actor) = self.actors.remove(&id)
-            && actor.object.valid()
-        {
-            let _ = actor.object.invoke("K2_DestroyActor", &[]);
+        if let Some(actor) = self.actors.remove(&id) {
+            actor.destroy();
         }
     }
 
@@ -1509,6 +1545,8 @@ impl EntityManager {
             let actor = self.actors.entry(id).or_insert_with(|| RemoteActor {
                 object: Object::default(),
                 animation: VehicleAnimation::default(),
+                drift_trail: DriftTrail::default(),
+                life: (state.packet.round_id, state.packet.spawn_generation),
                 collision_enabled: false,
                 collision_configured: false,
                 next_collision_attempt: now,
@@ -1559,6 +1597,7 @@ impl EntityManager {
                         .invoke("SetLifeSpan", &[Arg::float("InLifespan", GHOST_LIFETIME)]);
                     actor.object = candidate;
                     actor.animation = VehicleAnimation::default();
+                    actor.drift_trail = DriftTrail::default();
                     log(&format!("Created remote car for player {id}."));
                     actor.collision_enabled = false;
                     actor.collision_configured = false;
@@ -1577,6 +1616,11 @@ impl EntityManager {
             }
             if !actor.object.valid() {
                 continue;
+            }
+            let life = (state.packet.round_id, state.packet.spawn_generation);
+            if actor.life != life {
+                actor.drift_trail.clear(actor.object);
+                actor.life = life;
             }
             if refresh_lifetime {
                 let _ = actor
@@ -1659,6 +1703,11 @@ impl EntityManager {
                 pose.animation,
                 visual_delta,
                 &mut actor.animation,
+            );
+            self.remote_effects.update_drift(
+                actor.object,
+                &mut actor.drift_trail,
+                pose.animation.flags & 3 == 3,
             );
             if actor.collision_enabled {
                 let local = local_contact.get_or_insert_with(|| {
@@ -2142,26 +2191,7 @@ impl EntityManager {
             self.pending_spawn = Some(pending);
             return;
         }
-        let mesh = self.local_car.get_object("Mesh");
-        let physics_body = if mesh.valid() {
-            mesh
-        } else {
-            self.local_car.get_object("RootComponent")
-        };
-        let _ = physics_body.invoke(
-            "SetAllPhysicsLinearVelocity",
-            &[
-                Arg::vec3("NewVel", [0.0; 3]),
-                Arg::bool("bAddToCurrent", false),
-            ],
-        );
-        let _ = physics_body.invoke(
-            "SetAllPhysicsAngularVelocityInDegrees",
-            &[
-                Arg::vec3("NewAngVel", [0.0; 3]),
-                Arg::bool("bAddToCurrent", false),
-            ],
-        );
+        stop_car_physics(self.local_car);
         self.authorized_spawn = Some((grant.round_id, grant.spawn_generation));
         self.native_race_started = Some((grant.map_epoch, grant.round_id));
         self.reported_death = false;
@@ -2271,6 +2301,65 @@ impl EntityManager {
                 self.managed_input_controller = Object::default();
             }
         }
+    }
+
+    fn hold_finished_car(&mut self) {
+        if !self.local_car.valid()
+            || self.local_car.world() != self.world
+            || self.finished_car == self.local_car
+        {
+            return;
+        }
+        self.release_finished_car();
+        self.finished_car = self.local_car;
+        // Apply the native pawn's finish behavior after server acceptance.
+        // Its full solo finish event also drives progression and save logic.
+        let _ = self
+            .finished_car
+            .set("reachedTheFinishLine", Value::Bool(true));
+        if let Some(elapsed) = self
+            .finished_car
+            .call("startStopWatch", &[Arg::bool("stop", true)], "elapsedTime")
+            .and_then(|value| value.float())
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        {
+            let _ = self
+                .finished_car
+                .set("lastStopwatchTime", Value::F32(elapsed));
+            let _ = self
+                .finished_car
+                .set("isStopwatchPausedInSpectateMode", Value::Bool(true));
+        }
+        stop_car_physics(self.finished_car);
+        let body = self.finished_car.get_object("Mesh");
+        if body
+            .call("IsAnySimulatingPhysics", &[], "ReturnValue")
+            .and_then(|value| value.boolean())
+            == Some(true)
+            && body.invoke("SetSimulatePhysics", &[Arg::bool("bSimulate", false)])
+        {
+            self.finished_physics = body;
+        }
+        self.emergency_disable_contacts();
+        self.local_collision.restore_local();
+        #[cfg(feature = "dev-tools")]
+        log(&format!(
+            "Stopped the finished car (pid {}).",
+            std::process::id()
+        ));
+    }
+
+    fn release_finished_car(&mut self) {
+        let body = std::mem::take(&mut self.finished_physics);
+        if body.valid() && body.world() == self.world {
+            let _ = body.invoke("SetSimulatePhysics", &[Arg::bool("bSimulate", true)]);
+        }
+        let car = std::mem::take(&mut self.finished_car);
+        if car.valid() && car.world() == self.world {
+            let _ = car.set("reachedTheFinishLine", Value::Bool(false));
+            let _ = car.set("isStopwatchPausedInSpectateMode", Value::Bool(false));
+        }
+        self.finish_reported_at = None;
     }
 
     fn world_origin(&self) -> [i32; 3] {
@@ -2638,7 +2727,9 @@ impl EntityManager {
         if self.managed_match && native_deleter_check(&class, name) {
             // Neodash kills the calling car when it crosses the position in its
             // controller reference. A stale or foreign reference must not run.
-            return !self.managed_deleter_enabled || self.personal_deleter(object).is_none();
+            return object == self.finished_car
+                || !self.managed_deleter_enabled
+                || self.personal_deleter(object).is_none();
         }
         if self.may_switch_spectator_camera && spectator_camera_input(&class, name) {
             self.enqueue_spectator_camera_input();
@@ -2649,6 +2740,9 @@ impl EntityManager {
             return true;
         }
         if self.managed_race && native_car_death(&class, name) {
+            if object == self.finished_car {
+                return true;
+            }
             self.enqueue_native_death(object);
             return false;
         }
@@ -2765,18 +2859,20 @@ impl EntityManager {
         {
             self.retry_requested = None;
         }
-        if may_act && self.pending_spawn.is_none() && self.retry_requested.is_none() {
-            let died = !native_death.is_null() || self.local_car.get_bool("isDead") == Some(true);
-            if died && !self.reported_death {
-                self.reported_death = net.report_death();
-            }
-            if !died && manual_retry_requested(self.one_life_match, restart_input) {
-                net.request_retry();
-                self.retry_requested = Some(now);
-                self.discard_local_correction = true;
-            }
+        if self
+            .finish_reported_at
+            .is_some_and(|sent| !may_act || now.duration_since(sent) >= FINISH_CONFIRMATION_TIMEOUT)
+        {
+            self.finish_reported_at = None;
         }
-        if std::mem::take(&mut self.pending_finish) && may_act && self.pending_spawn.is_none() {
+        if std::mem::take(&mut self.pending_finish)
+            && may_act
+            && self.pending_spawn.is_none()
+            && self.retry_requested.is_none()
+            && !self.reported_death
+            && net.report_finish()
+        {
+            self.finish_reported_at = Some(now);
             #[cfg(all(feature = "dev-tools", feature = "ue4ss"))]
             if net.dev_worker() {
                 log(&format!(
@@ -2788,7 +2884,21 @@ impl EntityManager {
                     net.spawn_generation(),
                 ));
             }
-            net.report_finish();
+        }
+        if may_act
+            && self.pending_spawn.is_none()
+            && self.retry_requested.is_none()
+            && self.finish_reported_at.is_none()
+        {
+            let died = !native_death.is_null() || self.local_car.get_bool("isDead") == Some(true);
+            if died && !self.reported_death {
+                self.reported_death = net.report_death();
+            }
+            if !died && manual_retry_requested(self.one_life_match, restart_input) {
+                net.request_retry();
+                self.retry_requested = Some(now);
+                self.discard_local_correction = true;
+            }
         }
         // Always drain authoritative queues before any loading/disconnect early
         // return. A pre-transition correction or impulse must never fire later.
@@ -2994,6 +3104,9 @@ impl EntityManager {
             self.pending_spawn = None;
             self.retry_requested = None;
             self.update_managed_input(net);
+            if net.is_finished() {
+                self.hold_finished_car();
+            }
             let visual_delta = visual_delta_since(&mut self.last_visual_update, now);
             self.update_ghosts(net, now, false, visual_delta);
             self.update_remote_hud(now);
@@ -3001,6 +3114,9 @@ impl EntityManager {
                 self.status("Waiting for the round to end");
             }
             return Ok(());
+        }
+        if !self.finished_car.is_null() {
+            self.release_finished_car();
         }
         if self.spectator.active() {
             self.spectator.restore(self.local_car);
@@ -3179,7 +3295,11 @@ impl EntityManager {
             );
             self.last_send = Some(now);
         }
-        self.status(if self.retry_requested.is_some() {
+        self.status(if self.finish_reported_at.is_some() {
+            "Confirming finish…"
+        } else if net.managed_match() && net.match_phase() == 2 {
+            "Waiting for players to finish loading"
+        } else if self.retry_requested.is_some() {
             "Waiting for the server to reset the car"
         } else if self.reported_death {
             if self.one_life_match {

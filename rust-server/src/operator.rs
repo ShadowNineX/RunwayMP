@@ -426,7 +426,7 @@ fn match_config(
         manual_start: settings.custom,
         min_players: if settings.custom { 1 } else { 2 },
         max_players: 8,
-        race_limit_ms: 0,
+        race_limit_ms: u64::from(settings.round_limit_minutes) * 60_000,
         finish_grace_ms: 0,
         results_duration_ms: 0,
     }

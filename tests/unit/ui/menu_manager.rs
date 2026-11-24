@@ -371,6 +371,31 @@ fn voting_status_shows_the_authoritative_phase_deadline() {
 }
 
 #[test]
+fn custom_round_limit_accepts_only_the_shared_choices_and_cycles() {
+    assert_eq!(round_limit_minutes(&json!({"round_limit_minutes": 0})), 0);
+    assert_eq!(round_limit_minutes(&json!({"round_limit_minutes": 3})), 3);
+    assert_eq!(round_limit_minutes(&json!({"round_limit_minutes": 4})), 0);
+    assert_eq!(next_round_limit(0), 1);
+    assert_eq!(next_round_limit(3), 5);
+    assert_eq!(next_round_limit(10), 0);
+}
+
+#[test]
+fn game_ready_keeps_a_compact_overlay_without_a_native_stopwatch() {
+    assert!(compact_gameplay_overlay(2, true));
+    assert!(compact_gameplay_overlay(5, true));
+    assert!(!compact_gameplay_overlay(2, false));
+    assert!(!compact_gameplay_overlay(6, true));
+}
+
+#[test]
+fn round_timer_is_hidden_when_the_custom_limit_is_off() {
+    assert_eq!(configured_round_time(0, true, 90.0), None);
+    assert_eq!(configured_round_time(3, false, 90.0), None);
+    assert_eq!(configured_round_time(3, true, 90.0), Some(90.0));
+}
+
+#[test]
 fn racing_overlay_uses_only_native_time_or_actionable_status() {
     assert_eq!(
         racing_overlay_status(true, "Racing", Some(62.345), Some(117.65)),
@@ -390,6 +415,10 @@ fn racing_overlay_uses_only_native_time_or_actionable_status() {
         ("Respawning… · 0:50 left".into(), false)
     );
     assert_eq!(append_round_time(String::new(), Some(-1.0)), "0:00 left");
+    assert_eq!(
+        racing_overlay_status(true, "Confirming finish…", None, None),
+        ("Confirming finish…".into(), false)
+    );
     assert_eq!(
         racing_overlay_status(false, "Racing", Some(62.345), None),
         ("Waiting for race synchronization…".into(), false)

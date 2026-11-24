@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 const MAX_PLAYERS: usize = 8;
 const MAX_COMMANDS: usize = 32;
 const MAX_ABSOLUTE_POSITION_CM: f64 = 2_200_000_000.0;
+const MANUAL_START_RECOVERY_MS: u64 = 25_000;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,9 +82,6 @@ impl MatchConfig {
                 }
             }
         }
-        if self.race_limit_ms == 0 {
-            self.race_limit_ms = 180_000;
-        }
         if self.finish_grace_ms == 0 {
             self.finish_grace_ms = 30_000;
         }
@@ -147,6 +145,7 @@ pub struct MatchRuntime {
     commands: VecDeque<Command>,
     pending_map: Option<MatchConfig>,
     start_roster: Option<Vec<String>>,
+    manual_start_requested_ms: Option<u64>,
     map_changed: bool,
 }
 
@@ -163,6 +162,7 @@ impl MatchRuntime {
             commands: VecDeque::new(),
             pending_map: None,
             start_roster: None,
+            manual_start_requested_ms: None,
             map_changed: false,
         })
     }
@@ -208,9 +208,7 @@ impl MatchRuntime {
                 return false;
             }
             player.connected = true;
-            if matches!(self.phase, MatchPhase::Waiting | MatchPhase::Loading)
-                || (self.phase == MatchPhase::Staging && self.start_roster.is_some())
-            {
+            if matches!(self.phase, MatchPhase::Waiting | MatchPhase::Loading) {
                 player.waiting_next = false;
                 player.ready = false;
             }
@@ -470,6 +468,7 @@ impl MatchRuntime {
             self.config = self.pending_map.take().expect("checked pending map");
             self.phase = MatchPhase::Waiting;
             self.start_roster = None;
+            self.manual_start_requested_ms = None;
             self.deadline_ms = None;
             self.race_started_ms = None;
             self.players.retain(|_, player| player.connected);
@@ -502,7 +501,8 @@ impl MatchRuntime {
                         && !roster.is_empty()
                         && roster.len() <= self.config.max_players =>
                 {
-                    self.start_roster = Some(roster)
+                    self.start_roster = Some(roster);
+                    self.manual_start_requested_ms = Some(now_ms);
                 }
                 Command::Leave(identity) => {
                     if let Some(roster) = &mut self.start_roster {
@@ -511,6 +511,7 @@ impl MatchRuntime {
                 }
                 Command::CancelStart => {
                     self.start_roster = None;
+                    self.manual_start_requested_ms = None;
                     if self.config.manual_start && self.phase == MatchPhase::Loading {
                         self.phase = MatchPhase::Waiting;
                         changed = true;
@@ -536,6 +537,16 @@ impl MatchRuntime {
             changed = true;
         }
         if self.phase == MatchPhase::Loading
+            && self.config.manual_start
+            && self
+                .manual_start_requested_ms
+                .is_some_and(|started| now_ms.saturating_sub(started) >= MANUAL_START_RECOVERY_MS)
+            && !self.ready_to_start()
+            && self.recover_manual_start_loading()
+        {
+            changed = true;
+        }
+        if self.phase == MatchPhase::Loading
             && (!self.config.manual_start || self.start_roster.is_some())
             && self.ready_to_start()
         {
@@ -550,6 +561,8 @@ impl MatchRuntime {
             if !self.ready_to_start() {
                 self.phase = MatchPhase::Waiting;
                 self.deadline_ms = None;
+                self.start_roster = None;
+                self.manual_start_requested_ms = None;
                 return TickResult {
                     changed: true,
                     grant_spawn: false,
@@ -558,7 +571,8 @@ impl MatchRuntime {
             }
             self.phase = MatchPhase::Racing;
             self.start_roster = None;
-            self.deadline_ms = Some(now_ms.saturating_add(self.config.race_limit_ms));
+            self.deadline_ms = (self.config.race_limit_ms != 0)
+                .then(|| now_ms.saturating_add(self.config.race_limit_ms));
             self.race_started_ms = Some(now_ms);
             return TickResult {
                 changed: true,
@@ -612,6 +626,7 @@ impl MatchRuntime {
 
     fn begin_staging(&mut self, now_ms: u64) {
         self.phase = MatchPhase::Staging;
+        self.manual_start_requested_ms = None;
         self.deadline_ms = Some(now_ms.saturating_add(3_000));
         self.round_id = self.round_id.wrapping_add(1).max(1);
         for player in self.players.values_mut() {
@@ -627,6 +642,44 @@ impl MatchRuntime {
             player.eliminated = false;
             player.crash_reported = false;
         }
+    }
+
+    /// A manual start normally waits for every enrolled identity to complete
+    /// native travel.  After a bounded grace period, release the ready
+    /// survivors rather than leaving them in Loading forever. Failed racers
+    /// remain eligible for a configured late join; an insufficient survivor
+    /// set returns cleanly to the lobby for an explicit new Start.
+    fn recover_manual_start_loading(&mut self) -> bool {
+        let Some(roster) = self.start_roster.clone() else {
+            return false;
+        };
+        let ready = roster
+            .iter()
+            .filter(|identity| {
+                self.players.values().any(|player| {
+                    &player.steam_id == *identity
+                        && player.connected
+                        && player.ready
+                        && !player.waiting_next
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if ready.len() < self.config.min_players {
+            self.phase = MatchPhase::Waiting;
+            self.start_roster = None;
+            self.manual_start_requested_ms = None;
+            return true;
+        }
+        for player in self.players.values_mut() {
+            if roster.contains(&player.steam_id) && !ready.contains(&player.steam_id) {
+                player.ready = false;
+                player.waiting_next = true;
+                player.late_join = self.config.allow_join_in_progress;
+            }
+        }
+        self.start_roster = Some(ready);
+        true
     }
     fn ready_to_start(&self) -> bool {
         if self.config.manual_start {

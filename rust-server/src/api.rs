@@ -52,7 +52,16 @@ struct RoomInput {
     deleter_enabled: Option<bool>,
     #[serde(default)]
     allow_join_in_progress: Option<bool>,
+    #[serde(default)]
+    round_limit_minutes: Option<u8>,
     playlist: Vec<MapReference>,
+}
+
+struct ResolvedRoomSettings {
+    settings: RoomSettings,
+    deleter: Option<bool>,
+    late_join: Option<bool>,
+    round_limit: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -188,8 +197,8 @@ impl<W: Workers> Api<W> {
         let (status, result) = match (method, path) {
             ("GET", "/v1/me" | "/v1/queue") => (200, platform.me(&player)),
             ("POST", "/v1/rooms") => {
-                let (settings, _, _) = self.settings(request)?;
-                (201, platform.create_room(&player, settings))
+                let room = self.settings(request)?;
+                (201, platform.create_room(&player, room.settings))
             }
             ("POST", "/v1/rooms/join-code") => (
                 200,
@@ -231,10 +240,17 @@ impl<W: Workers> Api<W> {
                     ),
                     ("POST", [id, "start"]) => (202, platform.start(&player, id)),
                     ("PUT", [id, "settings"]) => {
-                        let (settings, deleter, late_join) = self.settings(request)?;
+                        let room = self.settings(request)?;
                         (
                             200,
-                            platform.change_settings(&player, id, settings, deleter, late_join),
+                            platform.change_settings(
+                                &player,
+                                id,
+                                room.settings,
+                                room.deleter,
+                                room.late_join,
+                                room.round_limit,
+                            ),
                         )
                     }
                     ("DELETE", [id, "leave"]) => (200, platform.leave(&player, id)),
@@ -263,10 +279,7 @@ impl<W: Workers> Api<W> {
         result.map(|value| Response::json(status, value))
     }
 
-    fn settings(
-        &self,
-        request: &Request,
-    ) -> Result<(RoomSettings, Option<bool>, Option<bool>), PlatformError> {
+    fn settings(&self, request: &Request) -> Result<ResolvedRoomSettings, PlatformError> {
         let mut input: RoomInput = body(request)?;
         if input.mode.is_empty() {
             input.mode = "retry".into();
@@ -281,19 +294,21 @@ impl<W: Workers> Api<W> {
                     .ok_or_else(|| error(400, "playlist contains an unapproved map"))
             })
             .collect::<Result<Vec<MapRevision>, _>>()?;
-        Ok((
-            RoomSettings {
+        Ok(ResolvedRoomSettings {
+            settings: RoomSettings {
                 name: input.name,
                 custom: true,
                 public: input.public,
                 mode: input.mode,
                 deleter_enabled: input.deleter_enabled.unwrap_or(true),
                 allow_join_in_progress: input.allow_join_in_progress.unwrap_or(true),
+                round_limit_minutes: input.round_limit_minutes.unwrap_or(0),
                 playlist,
             },
-            input.deleter_enabled,
-            input.allow_join_in_progress,
-        ))
+            deleter: input.deleter_enabled,
+            late_join: input.allow_join_in_progress,
+            round_limit: input.round_limit_minutes,
+        })
     }
 
     fn allow(&self, peer: IpAddr) -> bool {

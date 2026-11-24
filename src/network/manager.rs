@@ -846,14 +846,13 @@ impl NetworkManager {
         };
         self.send_reliable(request.encode(), "Could not request developer teleport.")
     }
-    pub fn report_finish(&mut self) {
-        if self.approved_map.finish_hook_supported {
-            let _ = self.action(
+    pub fn report_finish(&mut self) -> bool {
+        self.approved_map.finish_hook_supported
+            && self.action(
                 PacketType::Finish,
                 self.spawn_generation,
                 "Could not report finish.",
-            );
-        }
+            )
     }
     pub fn report_death(&mut self) -> bool {
         if self.local_round_complete() || self.match_phase != 5 || self.spawn_generation == 0 {
@@ -1100,6 +1099,9 @@ impl NetworkManager {
     pub fn is_eliminated(&self) -> bool {
         self.terminal_players.get(&self.local_player_id) == Some(&protocol::LIFECYCLE_ELIMINATED)
     }
+    pub fn is_finished(&self) -> bool {
+        self.terminal_players.get(&self.local_player_id) == Some(&protocol::LIFECYCLE_FINISHED)
+    }
     pub fn local_round_complete(&self) -> bool {
         self.terminal_players.contains_key(&self.local_player_id)
     }
@@ -1286,7 +1288,7 @@ impl crate::game::NetworkPort for NetworkManager {
     fn report_death(&mut self) -> bool {
         self.report_death()
     }
-    fn report_finish(&mut self) {
+    fn report_finish(&mut self) -> bool {
         self.report_finish()
     }
 }

@@ -9,6 +9,8 @@ pub const DELETER_ENABLED: u8 = 0b0000_0001;
 pub const DEFAULT_RULES: u8 = DELETER_ENABLED | 0b0000_0010;
 pub const CAR_BUMPS_ENABLED: u8 = 0b0000_0100;
 pub const VALID_RULES_MASK: u8 = DEFAULT_RULES | CAR_BUMPS_ENABLED;
+/// Values offered by custom lobbies. Zero leaves a round open-ended.
+pub const CUSTOM_ROUND_LIMIT_MINUTES: [u8; 6] = [0, 1, 2, 3, 5, 10];
 pub mod validation;
 
 #[repr(u8)]

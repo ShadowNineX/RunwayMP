@@ -210,6 +210,7 @@ fn reconnect_lifecycle_blocks_local_grants_until_the_next_round() {
     let eliminated = protocol::encode_lifecycle(7, 3, 1, protocol::LIFECYCLE_ELIMINATED).unwrap();
     network.handle_packet(1, &eliminated, true, &mut remote, &mut left);
     assert!(network.is_eliminated());
+    assert!(!network.is_finished());
     network.handle_packet(1, &spawn_grant(3, 2, 41), true, &mut remote, &mut left);
     assert!(network.take_spawn_grant().is_none());
     network.handle_packet(
@@ -220,6 +221,10 @@ fn reconnect_lifecycle_blocks_local_grants_until_the_next_round() {
         &mut left,
     );
     assert!(!network.local_round_complete());
+    let finished = protocol::encode_lifecycle(7, 4, 1, protocol::LIFECYCLE_FINISHED).unwrap();
+    network.handle_packet(1, &finished, true, &mut remote, &mut left);
+    assert!(network.is_finished());
+    assert!(!network.is_eliminated());
 }
 
 #[test]

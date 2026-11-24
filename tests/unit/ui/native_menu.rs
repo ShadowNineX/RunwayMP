@@ -393,6 +393,32 @@ fn host_lobby_places_roster_before_race_controls_and_match_settings() {
     assert!(roster < controls && controls < ready && ready < start && start < settings);
 }
 
+#[test]
+fn host_can_cycle_the_custom_round_limit() {
+    let mut menu = NativeMenu::new();
+    menu.update(View {
+        open: true,
+        screen: Screen::Lobby,
+        actions_available: true,
+        lobby: Lobby {
+            active: true,
+            owner: true,
+            editable: true,
+            round_limit_minutes: 3,
+            ..Lobby::default()
+        },
+        ..View::default()
+    });
+
+    assert!(menu.layout().actions.iter().any(|row| matches!(
+        row,
+        Row::Button { label, action, enabled }
+            if label == "Round limit: 3 min"
+                && action.kind == ActionKind::ToggleRoundLimit
+                && *enabled
+    )));
+}
+
 fn has_action(layout: &Layout, expected: ActionKind) -> bool {
     layout.actions.iter().any(|row| {
         matches!(

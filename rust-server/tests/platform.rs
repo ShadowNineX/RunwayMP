@@ -48,6 +48,7 @@ fn settings() -> RoomSettings {
         mode: "retry".into(),
         deleter_enabled: true,
         allow_join_in_progress: true,
+        round_limit_minutes: 0,
         playlist: vec![map("level1-01")],
     }
 }
@@ -146,7 +147,7 @@ fn switching_modes_clears_manual_one_life_readiness() {
     assert_eq!(platform.me("host").unwrap()["own_ready"], true);
 
     let retry = platform
-        .change_settings("host", &id, settings(), None, None)
+        .change_settings("host", &id, settings(), None, None, None)
         .unwrap();
     assert_eq!(retry["own_ready"], false);
     assert_eq!(retry["can_start"], true);
@@ -159,6 +160,7 @@ fn switching_modes_clears_manual_one_life_readiness() {
                 mode: "one_life".into(),
                 ..settings()
             },
+            None,
             None,
             None,
         )
